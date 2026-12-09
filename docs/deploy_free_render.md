@@ -81,7 +81,7 @@ problem set either way.
    | `GEMINI_API_KEY` | your Gemini key |
    | `OPENAI_API_KEY` | optional fallback, can be empty |
    | `JDOODLE_CLIENT_ID` / `JDOODLE_CLIENT_SECRET` | your JDoodle keys |
-   | `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` / `DEFAULT_FROM_EMAIL` | Gmail address + app password |
+   | `EMAIL_API_KEY` / `DEFAULT_FROM_EMAIL` | Brevo (free, 300 mails/day) API key + a sender verified in Brevo, e.g. `Elevo <you@gmail.com>`. Render's free plan blocks SMTP, so Gmail SMTP cannot work there. |
 
 4. **Apply**. The first build installs packages, builds CSS, collects static
    files, runs migrations on Neon and seeds plans/problems (safe to re-run).

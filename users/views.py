@@ -14,6 +14,9 @@ from django.db import transaction
 from django.db.models import Avg, Count, Prefetch, Q
 from django.conf import settings
 from django.views.decorators.http import require_POST
+from django.utils.http import url_has_allowed_host_and_scheme, urlencode
+import logging
+import secrets
 from core.placement_readiness import (
     compute_readiness_score,
     confidence_from_activity,
@@ -34,6 +37,13 @@ from .forms import (
 )
 from posts.models import Comment, Follow, Post, Repost
 from practice.models import Problem
+
+logger = logging.getLogger(__name__)
+
+
+def _find_user_by_email(email):
+    """Case-insensitive email lookup that never raises on duplicates."""
+    return User.objects.filter(email__iexact=(email or '').strip()).order_by('id').first()
 
 
 # --- Role helper functions ---
@@ -137,20 +147,20 @@ def signup(request):
                         messages.error(request, f"{field_label}: {error}")
             
             # Redirect back to the unified login/signup page preserving signup mode
-            redirect_url = f"{reverse('login')}?mode=signup"
+            params = {'mode': 'signup'}
             if invite_token:
-                redirect_url += f"&invite_token={invite_token}"
+                params['invite_token'] = invite_token
             if invite_email:
-                redirect_url += f"&email={invite_email}"
-            return redirect(redirect_url)
+                params['email'] = invite_email
+            return redirect(f"{reverse('login')}?{urlencode(params)}")
     else:
         # GET requests: redirect to the unified auth page in signup mode
-        redirect_url = f"{reverse('login')}?mode=signup"
+        params = {'mode': 'signup'}
         if invite_token:
-            redirect_url += f"&invite_token={invite_token}"
+            params['invite_token'] = invite_token
         if invite_email:
-            redirect_url += f"&email={invite_email}"
-        return redirect(redirect_url)
+            params['email'] = invite_email
+        return redirect(f"{reverse('login')}?{urlencode(params)}")
 
 
 @login_required
@@ -263,7 +273,7 @@ def resend_verification(request):
         if form.is_valid():
             email = form.cleaned_data['email']
             try:
-                user = User.objects.get(email=email)
+                user = User.objects.filter(email__iexact=email).order_by("id").first() or User.objects.get(email=email)
                 
                 # Delete old unused tokens
                 EmailVerificationToken.objects.filter(user=user, is_used=False).delete()
@@ -295,26 +305,26 @@ def forgot_password(request):
         form = ForgotPasswordForm(request.POST)
         if form.is_valid():
             email = form.cleaned_data['email']
-            try:
-                user = User.objects.get(email=email)
-                
-                # Delete old unused tokens
-                PasswordResetToken.objects.filter(user=user, is_used=False).delete()
-                
-                # Create new token
-                reset_token = PasswordResetToken.objects.create(user=user)
-                reset_token.send_reset_email()
-                
-                # Store token in session for OTP verification
-                request.session['reset_token_id'] = reset_token.id
-                
-                messages.success(request, f"Password reset OTP sent to {email}")
-                return redirect('users:verify_otp')
-                
-            except User.DoesNotExist:
+            user = _find_user_by_email(email)
+            if user is None:
                 messages.error(request, "No account found with this email.")
-            except Exception as e:
-                messages.error(request, "Failed to send reset email. Please try again later.")
+            else:
+                try:
+                    with transaction.atomic():
+                        # Delete old unused tokens, then issue a fresh one
+                        PasswordResetToken.objects.filter(user=user, is_used=False).delete()
+                        reset_token = PasswordResetToken.objects.create(user=user)
+                        reset_token.send_reset_email()
+                except Exception:
+                    # Logged so the real cause (SMTP blocked, bad API key, unverified sender...)
+                    # shows up in the host's logs instead of being swallowed.
+                    logger.exception("Password reset email failed for user id=%s", user.pk)
+                    messages.error(request, "We couldn't send the reset email right now. Please try again in a few minutes.")
+                else:
+                    # Store token in session for OTP verification
+                    request.session['reset_token_id'] = reset_token.id
+                    messages.success(request, f"Password reset OTP sent to {user.email}")
+                    return redirect('users:verify_otp')
     else:
         form = ForgotPasswordForm()
     
@@ -350,7 +360,7 @@ def verify_otp(request):
         if form.is_valid():
             entered_otp = form.cleaned_data['otp']
             
-            if entered_otp == reset_token.otp:
+            if secrets.compare_digest(entered_otp, reset_token.otp):
                 # OTP correct, proceed to password reset
                 request.session['verified_reset_token_id'] = reset_token.id
                 return redirect('users:reset_password')
@@ -515,30 +525,42 @@ def analyze_profile_resume(request):
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
 
 
-# --- Enhanced Login View (Email Verification Check Removed) ---
+# --- Login View (username or email) ---
+def _safe_next_url(request):
+    """Return the ?next / posted next URL only if it points back at this site."""
+    candidate = request.POST.get('next') or request.GET.get('next') or ''
+    if candidate and url_has_allowed_host_and_scheme(
+        candidate,
+        allowed_hosts={request.get_host()},
+        require_https=request.is_secure(),
+    ):
+        return candidate
+    return ''
+
+
 def custom_login(request):
-    """Custom login view without email verification check."""
+    """Login with username or email. Errors are shown as toasts on the unified auth page."""
     if request.user.is_authenticated:
-        return redirect('dashboard_redirect')
-    
+        return redirect(_safe_next_url(request) or 'dashboard_redirect')
+
+    next_url = _safe_next_url(request)
+
     if request.method == 'POST':
         form = CustomLoginForm(request, data=request.POST)
         if form.is_valid():
             user = form.get_user()
-            
-            # Login directly without email verification check
             auth_login(request, user)
             messages.success(request, f"Welcome back, {user.username}!")
-            
-            # Redirect to next URL or dashboard
-            next_url = request.GET.get('next', 'dashboard_redirect')
-            return redirect(next_url)
-        else:
-            messages.error(request, "Invalid credentials. Please try again.")
+            return redirect(next_url or 'dashboard_redirect')
+
+        # Show the specific reason (wrong password, inactive account...) instead of failing silently
+        errors = form.non_field_errors() or ["Invalid credentials. Please try again."]
+        for error in errors:
+            messages.error(request, error)
     else:
         form = CustomLoginForm()
-    
-    return render(request, 'registration/login.html', {'form': form})
+
+    return render(request, 'registration/login.html', {'form': form, 'next': next_url})
 
 
 # --- Logged-in User Profile View ---

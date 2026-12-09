@@ -211,6 +211,11 @@ EMAIL_PORT = env.int("EMAIL_PORT", default=587)
 EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)
 EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
+# Never block a request for long on a dead mail server (SMTP is blocked on Render's free plan).
+EMAIL_TIMEOUT = env.int("EMAIL_TIMEOUT", default=10)
+# Used by elevo.email_backends.HttpApiEmailBackend (HTTPS email API: "brevo" or "resend")
+EMAIL_API_PROVIDER = env("EMAIL_API_PROVIDER", default="brevo")
+EMAIL_API_KEY = env("EMAIL_API_KEY", default="")
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="webmaster@localhost")
 
 NLTK_DATA_DIR = os.path.join(BASE_DIR, "nltk_data")
