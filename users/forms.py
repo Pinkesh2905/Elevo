@@ -42,7 +42,8 @@ class SignupForm(UserCreationForm):
     
     def clean_email(self):
         email = self.cleaned_data.get('email')
-        if User.objects.filter(email=email).exists():
+        email = (email or '').strip()
+        if User.objects.filter(email__iexact=email).exists():
             raise ValidationError("An account with this email already exists.")
         return email
 
@@ -74,12 +75,11 @@ class CustomLoginForm(AuthenticationForm):
         
         if username and password:
             # Check if username is actually an email
+            username = username.strip()
             if '@' in username:
-                try:
-                    user = User.objects.get(email=username)
-                    username = user.username
-                except User.DoesNotExist:
-                    pass
+                match = User.objects.filter(email__iexact=username).order_by('id').first()
+                if match:
+                    username = match.username
             
             self.user_cache = authenticate(
                 self.request, username=username, password=password
@@ -166,7 +166,7 @@ class ForgotPasswordForm(forms.Form):
     
     def clean_email(self):
         email = self.cleaned_data.get('email')
-        if not User.objects.filter(email=email).exists():
+        if not User.objects.filter(email__iexact=(email or '').strip()).exists():
             raise ValidationError("No account found with this email address.")
         return email
 
@@ -229,7 +229,7 @@ class ResendVerificationForm(forms.Form):
     def clean_email(self):
         email = self.cleaned_data.get('email')
         try:
-            user = User.objects.get(email=email)
+            user = User.objects.filter(email__iexact=email).order_by("id").first() or User.objects.get(email=email)
             if user.profile.is_email_verified:
                 raise ValidationError("This email is already verified.")
         except User.DoesNotExist:

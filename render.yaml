@@ -65,18 +65,12 @@ services:
       - key: JDOODLE_CLIENT_SECRET
         sync: false
 
-      # --- email (Gmail SMTP with an app password) ---
+      # --- email: HTTPS API (Render's free plan blocks SMTP ports 25/465/587) ---
       - key: EMAIL_BACKEND
-        value: django.core.mail.backends.smtp.EmailBackend
-      - key: EMAIL_HOST
-        value: smtp.gmail.com
-      - key: EMAIL_PORT
-        value: "587"
-      - key: EMAIL_USE_TLS
-        value: "True"
-      - key: EMAIL_HOST_USER
+        value: elevo.email_backends.HttpApiEmailBackend
+      - key: EMAIL_API_PROVIDER
+        value: brevo              # or "resend"
+      - key: EMAIL_API_KEY
         sync: false
-      - key: EMAIL_HOST_PASSWORD
-        sync: false
-      - key: DEFAULT_FROM_EMAIL
+      - key: DEFAULT_FROM_EMAIL   # e.g. Elevo <you@gmail.com>; must be verified with the provider
         sync: false

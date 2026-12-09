@@ -4,6 +4,7 @@ from django.urls import path, include
 from django.conf import settings
 from django.conf.urls.static import static
 from django.contrib.auth import views as auth_views
+from users.views import custom_login
 
 urlpatterns = [
     path('admin/', admin.site.urls),
@@ -17,6 +18,10 @@ urlpatterns = [
     path('org/', include('organizations.urls', namespace='organizations')),
     path('assessments/', include('assessments.urls', namespace='assessments')),
     
+    # The unified login page posts here; must come before auth.urls so the stock LoginView
+    # (no email login, silent failures) never handles it.
+    path('accounts/login/', custom_login, name='login'),
+
     # Django's built-in authentication URLs (for login, logout, password reset)
     # These provide 'login', 'logout', 'password_reset', etc. view names globally.
     path('accounts/', include('django.contrib.auth.urls')), 
