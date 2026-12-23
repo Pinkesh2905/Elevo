@@ -5,7 +5,7 @@ from django.test import TestCase, override_settings
 from django.utils.text import slugify
 
 from .models import CodeTemplate, Problem, TestCase as ProblemTestCase
-from .views import execute_code_jdoodle, _build_python_harness
+from .views import execute_code_jdoodle, _build_python_harness, _strip_type_annotations
 
 
 class PracticeExecutionTests(TestCase):
@@ -55,11 +55,15 @@ class PracticeExecutionTests(TestCase):
         self.assertEqual(result["error"], "Invalid response from code execution service")
         self.assertIn("bad gateway", result["details"])
 
-    def test_python_harness_includes_future_annotations(self):
+    def test_python_harness_strips_annotations_and_compiles(self):
+        # Annotations are stripped before wrapping (JDoodle runs an older
+        # Python), so the harness no longer needs a __future__ import.
         code = (
             "class Solution:\n"
             "    def twoSum(self, nums: list[int], target: int) -> list[int]:\n"
             "        return [0, 1]\n"
         )
-        harness = _build_python_harness(code, "[2,7,11,15]\n9")
-        self.assertIn("from __future__ import annotations", harness)
+        harness = _build_python_harness(_strip_type_annotations(code), "[2,7,11,15]\n9")
+        self.assertNotIn("list[int]", harness)
+        self.assertIn("Solution().twoSum", harness)
+        compile(harness, "<harness>", "exec")
