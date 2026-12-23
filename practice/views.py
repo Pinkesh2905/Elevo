@@ -26,8 +26,6 @@ from .forms import ProblemFilterForm, CodeSubmissionForm
 from django.conf import settings
 
 # JDoodle API Configuration
-JD_CLIENT_ID = getattr(settings, 'JDOODLE_CLIENT_ID', None)
-JD_CLIENT_SECRET = getattr(settings, 'JDOODLE_CLIENT_SECRET', None)
 JD_EXECUTE_URL = "https://api.jdoodle.com/v1/execute"
 
 
@@ -286,7 +284,7 @@ __args = []
 for __ln in __raw.splitlines():
     __ln = __ln.strip()
     if not __ln: continue
-    __match = __re.match(r'^[A-Za-z_]\w*\s*=\s*(.*)', __ln)
+    __match = __re.match(r'^[A-Za-z_]\\w*\\s*=\\s*(.*)', __ln)
     if __match:
         __ln = __match.group(1)
     __args.append(__parse_arg(__ln))
@@ -723,7 +721,10 @@ def execute_code_jdoodle(code, language, stdin):
                 'details': f'Mock executor currently only supports python3, requested: {language}'
             }
             
-    if not (JD_CLIENT_ID and JD_CLIENT_SECRET):
+    # Read credentials at call time so settings changes (and test overrides) apply.
+    client_id = getattr(settings, 'JDOODLE_CLIENT_ID', None)
+    client_secret = getattr(settings, 'JDOODLE_CLIENT_SECRET', None)
+    if not (client_id and client_secret):
         return {
             'output': '',
             'error': 'JDoodle credentials not configured',
@@ -741,8 +742,8 @@ def execute_code_jdoodle(code, language, stdin):
             stdin_value = ""
 
     payload = {
-        "clientId": JD_CLIENT_ID,
-        "clientSecret": JD_CLIENT_SECRET,
+        "clientId": client_id,
+        "clientSecret": client_secret,
         "script": script,
         "language": language,
         "versionIndex": "0",
