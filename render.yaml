@@ -15,7 +15,9 @@ services:
     plan: free
     region: singapore
     buildCommand: "bash ./build.sh"
-    startCommand: "gunicorn elevo.wsgi:application --bind 0.0.0.0:$PORT --timeout 120 --access-logfile -"
+    # One process with threads: open chat streams each hold a thread, not a whole
+    # worker, and the in-memory cache (typing, online status) is shared.
+    startCommand: "gunicorn elevo.wsgi:application --bind 0.0.0.0:$PORT --worker-class gthread --threads 16 --timeout 120 --access-logfile -"
     envVars:
       # --- runtime ---
       - key: PYTHON_VERSION
@@ -23,7 +25,7 @@ services:
       - key: ELEVO_ENV
         value: production
       - key: WEB_CONCURRENCY
-        value: 2              # 512 MB RAM on the free plan
+        value: 1              # 512 MB RAM on the free plan; concurrency comes from threads
       - key: DJANGO_Q_SYNC
         value: "true"         # no separate worker on the free plan: run tasks inline
 
@@ -65,18 +67,12 @@ services:
       - key: JDOODLE_CLIENT_SECRET
         sync: false
 
-      # --- email (Gmail SMTP with an app password) ---
+      # --- email: HTTPS API (Render's free plan blocks SMTP ports 25/465/587) ---
       - key: EMAIL_BACKEND
-        value: django.core.mail.backends.smtp.EmailBackend
-      - key: EMAIL_HOST
-        value: smtp.gmail.com
-      - key: EMAIL_PORT
-        value: "587"
-      - key: EMAIL_USE_TLS
-        value: "True"
-      - key: EMAIL_HOST_USER
+        value: elevo.email_backends.HttpApiEmailBackend
+      - key: EMAIL_API_PROVIDER
+        value: brevo              # or "resend"
+      - key: EMAIL_API_KEY
         sync: false
-      - key: EMAIL_HOST_PASSWORD
-        sync: false
-      - key: DEFAULT_FROM_EMAIL
+      - key: DEFAULT_FROM_EMAIL   # e.g. Elevo <you@gmail.com>; must be verified with the provider
         sync: false

@@ -21,3 +21,7 @@ SECURE_HSTS_PRELOAD = False
 
 # Sales demo mode can be explicitly enabled in staging.
 SALES_DEMO_MODE = env.bool("SALES_DEMO_MODE", default=True)
+
+# The mock executor runs submitted code inside the web server, with access to its
+# secrets. It is a local-development tool; never allow it here, whatever the env says.
+USE_MOCK_EXECUTOR = False

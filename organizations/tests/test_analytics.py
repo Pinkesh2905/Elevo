@@ -93,6 +93,7 @@ class AnalyticsKPITests(TestCase):
         expected_keys = {
             "active_members", "attempt_rate", "completion_rate",
             "avg_aptitude_score", "avg_interview_score", "readiness_score",
+            "readiness_band", "readiness_confidence_score", "readiness_confidence_band",
             "aptitude_attempts", "aptitude_completed",
             "coding_submissions", "coding_accepted",
             "interview_sessions", "interview_completed",

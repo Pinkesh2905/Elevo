@@ -81,7 +81,7 @@ problem set either way.
    | `GEMINI_API_KEY` | your Gemini key |
    | `OPENAI_API_KEY` | optional fallback, can be empty |
    | `JDOODLE_CLIENT_ID` / `JDOODLE_CLIENT_SECRET` | your JDoodle keys |
-   | `EMAIL_HOST_USER` / `EMAIL_HOST_PASSWORD` / `DEFAULT_FROM_EMAIL` | Gmail address + app password |
+   | `EMAIL_API_KEY` / `DEFAULT_FROM_EMAIL` | Brevo (free, 300 mails/day) API key + a sender verified in Brevo, e.g. `Elevo <you@gmail.com>`. Render's free plan blocks SMTP, so Gmail SMTP cannot work there. |
 
 4. **Apply**. The first build installs packages, builds CSS, collects static
    files, runs migrations on Neon and seeds plans/problems (safe to re-run).
@@ -103,10 +103,20 @@ problem set either way.
 
 Free services sleep after 15 minutes without traffic, so the first visitor
 waits about a minute. A free pinger keeps it awake: create a job at
-https://cron-job.org that requests `https://elevo.life/` every 10 minutes.
+https://cron-job.org that requests `https://elevo.life/healthz/` every 10 minutes.
 One service running all month is about 744 hours, inside the 750 free hours.
 
 ---
+
+## How the web process runs
+
+`render.yaml` starts one gunicorn process with 16 threads (`--worker-class gthread`).
+Open chat pages hold a connection each, so they use a thread rather than blocking the
+site, and typing/online status lives in that process's memory. If you ever raise
+`WEB_CONCURRENCY`, move `CACHES` to a shared store (Redis) first, or online status and
+login throttling will differ between processes.
+
+Errors are written to the service's **Logs** tab in Render.
 
 ## Known limits on the free setup
 

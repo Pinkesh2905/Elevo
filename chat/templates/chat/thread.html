@@ -189,8 +189,19 @@
     right: -80px;
   }
 
-  .message-row:hover .message-actions {
+  .message-row:hover .message-actions,
+  .message-row:focus-within .message-actions {
     opacity: 1;
+  }
+
+  /* Touch screens can't hover, and beside the bubble there is no room: sit below it */
+  @media (hover: none), (max-width: 1023px) {
+    .message-row .message-actions {
+      position: static;
+      transform: none;
+      margin-top: 0.25rem;
+      opacity: 0.8;
+    }
   }
 
   .action-btn {
@@ -320,7 +331,14 @@
     grid-template-columns: repeat(6, 1fr);
     gap: 4px;
     z-index: 100;
-    width: 240px;
+    width: max-content;
+  }
+
+  /* Near the left edge, open to the right so nothing is cut off */
+  #composerEmojiPopover,
+  .message-row:not(.flex-row-reverse) .emoji-popover {
+    right: auto;
+    left: 0;
   }
 
   .dark .emoji-popover {
@@ -571,7 +589,7 @@
                     <div class="h-px flex-1 bg-slate-200 dark:bg-white/10"></div>
                   </div>
                 {% endif %}
-                <div class="message-row flex {% if message.sender_id == request.user.id %}flex-row-reverse{% else %}flex-row{% endif %} items-end gap-2 px-4">
+                <div data-msg-id="{{ message.id }}" data-timestamp="{{ message.created_at|date:'c' }}" class="message-row flex {% if message.sender_id == request.user.id %}flex-row-reverse{% else %}flex-row{% endif %} items-end gap-2 px-4">
                   <div class="message-wrapper {% if message.sender_id == request.user.id %}items-end{% else %}items-start{% endif %}">
                     {% if message.parent_message %}
                       <div class="reply-preview">
@@ -597,7 +615,7 @@
                     {% if message.grouped_reactions %}
                       <div class="reactions-container">
                         {% for r in message.grouped_reactions %}
-                          <button type="button" class="reaction-pill {% if r.reacted %}reacted{% endif %}" data-emoji="{{ r.emoji }}" onclick="toggleReaction('{{ message.id }}', '{{ r.emoji }}')">
+                          <button type="button" class="reaction-pill {% if r.reacted %}reacted{% endif %}" data-emoji="{{ r.emoji }}" data-react-id="{{ message.id }}">
                             <span>{{ r.emoji }}</span>
                             <span class="count">{{ r.count }}</span>
                           </button>
@@ -617,7 +635,7 @@
                   </div>
 
                   <div class="message-actions">
-                    <button type="button" class="action-btn" onclick="setReplyTo('{{ message.id }}', '{{ message.sender.get_full_name|default:message.sender.username }}', '{{ message.content|escapejs }}')" title="Reply">
+                    <button type="button" class="action-btn" data-reply-id="{{ message.id }}" data-reply-sender="{{ message.sender.get_full_name|default:message.sender.username }}" data-reply-text="{{ message.content|default:'Attachment' }}" title="Reply">
                       <i class="ri-reply-line"></i>
                     </button>
                     <div class="emoji-picker-btn">
@@ -980,7 +998,7 @@
 
       const reactionsMarkup = (message.reactions && message.reactions.length) 
         ? `<div class="reactions-container">${message.reactions.map(r => `
-            <button type="button" class="reaction-pill ${r.reacted ? 'reacted' : ''}" data-emoji="${escapeHtml(r.emoji)}" onclick="toggleReaction('${message.id}', '${escapeHtml(r.emoji)}')">
+            <button type="button" class="reaction-pill ${r.reacted ? 'reacted' : ''}" data-emoji="${escapeHtml(r.emoji)}" data-react-id="${message.id}">
               <span>${escapeHtml(r.emoji)}</span>
               <span class="count">${r.count}</span>
             </button>
@@ -1004,7 +1022,7 @@
           </div>
         </div>
         <div class="message-actions">
-          <button type="button" class="action-btn" onclick="setReplyTo('${message.id}', '${escapeHtml(message.sender)}', '${escapeHtml(message.content || '').replace(/'/g, "\\'")}')" title="Reply">
+          <button type="button" class="action-btn" data-reply-id="${message.id}" data-reply-sender="${escapeHtml(message.sender)}" data-reply-text="${escapeHtml(message.content || 'Attachment')}" title="Reply">
             <i class="ri-reply-line"></i>
           </button>
           <div class="emoji-picker-btn">
@@ -1027,6 +1045,16 @@
       document.getElementById('replyContext').classList.add('flex');
       messageInput.focus();
     }
+
+    messagesList?.addEventListener('click', (event) => {
+      const reply = event.target.closest('[data-reply-id]');
+      if (reply) {
+        setReplyTo(reply.dataset.replyId, reply.dataset.replySender, reply.dataset.replyText);
+        return;
+      }
+      const pill = event.target.closest('[data-react-id]');
+      if (pill) toggleReaction(pill.dataset.reactId, pill.dataset.emoji);
+    });
 
     function cancelReply() {
       currentReplyId = null;
@@ -1144,7 +1172,7 @@
               wrapper.insertBefore(reactionsContainer, wrapper.querySelector('.message-meta'));
             }
             reactionsContainer.innerHTML = update.reactions.map(r => `
-              <button type="button" class="reaction-pill ${r.reacted ? 'reacted' : ''}" data-emoji="${escapeHtml(r.emoji)}" onclick="toggleReaction('${update.id}', '${escapeHtml(r.emoji)}')">
+              <button type="button" class="reaction-pill ${r.reacted ? 'reacted' : ''}" data-emoji="${escapeHtml(r.emoji)}" data-react-id="${update.id}">
                 <span>${escapeHtml(r.emoji)}</span>
                 <span class="count">${r.count}</span>
               </button>
@@ -1580,8 +1608,13 @@
       document.querySelectorAll('.emoji-popover').forEach(p => p.classList.add('hidden'));
     });
 
+    // Used by inline handlers, which can't see inside this closure
+    window.toggleEmojiPopover = toggleEmojiPopover;
+    window.insertEmoji = insertEmoji;
+
     autoresizeInput();
     sidebarRefreshInterval = window.setInterval(() => {
+      if (document.hidden) return;
       refreshSidebar().catch(() => {});
     }, 15000);
 

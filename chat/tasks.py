@@ -6,6 +6,9 @@ from django.utils import timezone
 from datetime import timedelta
 from django.contrib.auth.models import User
 from .models import Message
+import logging
+
+logger = logging.getLogger(__name__)
 
 def send_missed_message_emails():
     """
@@ -74,8 +77,7 @@ def send_missed_message_emails():
             Message.objects.filter(id__in=[m.id for m in messages]).update(email_sent=True)
             emails_sent_count += 1
             
-        except Exception as e:
-            # In a real production app, we'd log this properly
-            print(f"Failed to send missed message email to {recipient.email}: {str(e)}")
+        except Exception:
+            logger.exception("Missed-message email failed for user id=%s", recipient.pk)
 
     return f"Sent {emails_sent_count} notification email(s) for {unread_messages.count()} messages."

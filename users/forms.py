@@ -40,9 +40,16 @@ class SignupForm(UserCreationForm):
             'placeholder': 'Confirm your password'
         })
     
+    def clean_username(self):
+        username = super().clean_username() if hasattr(super(), 'clean_username') else self.cleaned_data.get('username')
+        if username and User.objects.filter(username__iexact=username).exists():
+            raise ValidationError("A user with that username already exists.")
+        return username
+
     def clean_email(self):
         email = self.cleaned_data.get('email')
-        if User.objects.filter(email=email).exists():
+        email = (email or '').strip()
+        if User.objects.filter(email__iexact=email).exists():
             raise ValidationError("An account with this email already exists.")
         return email
 
@@ -74,12 +81,11 @@ class CustomLoginForm(AuthenticationForm):
         
         if username and password:
             # Check if username is actually an email
+            username = username.strip()
             if '@' in username:
-                try:
-                    user = User.objects.get(email=username)
-                    username = user.username
-                except User.DoesNotExist:
-                    pass
+                match = User.objects.filter(email__iexact=username).order_by('id').first()
+                if match:
+                    username = match.username
             
             self.user_cache = authenticate(
                 self.request, username=username, password=password
@@ -166,7 +172,7 @@ class ForgotPasswordForm(forms.Form):
     
     def clean_email(self):
         email = self.cleaned_data.get('email')
-        if not User.objects.filter(email=email).exists():
+        if not User.objects.filter(email__iexact=(email or '').strip()).exists():
             raise ValidationError("No account found with this email address.")
         return email
 
@@ -229,7 +235,7 @@ class ResendVerificationForm(forms.Form):
     def clean_email(self):
         email = self.cleaned_data.get('email')
         try:
-            user = User.objects.get(email=email)
+            user = User.objects.filter(email__iexact=email).order_by("id").first() or User.objects.get(email=email)
             if user.profile.is_email_verified:
                 raise ValidationError("This email is already verified.")
         except User.DoesNotExist:
@@ -266,7 +272,7 @@ class EmailChangeForm(forms.Form):
         new_email = self.cleaned_data.get('new_email')
         if new_email == self.user.email:
             raise ValidationError("This is your current email address.")
-        if User.objects.filter(email=new_email).exists():
+        if User.objects.filter(email__iexact=new_email).exists():
             raise ValidationError("An account with this email already exists.")
         return new_email
     

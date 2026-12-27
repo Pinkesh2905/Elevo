@@ -11,6 +11,7 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib.admin.views.decorators import staff_member_required
 from django.http import JsonResponse, HttpResponseBadRequest
+from django.db import transaction
 from django.db.models import Q, Count, Prefetch, F
 from django.utils import timezone
 from django.contrib import messages
@@ -24,11 +25,27 @@ from .forms import ProblemFilterForm, CodeSubmissionForm
 
 # Import Django settings
 from django.conf import settings
+import logging
+
+logger = logging.getLogger(__name__)
 
 # JDoodle API Configuration
-JD_CLIENT_ID = getattr(settings, 'JDOODLE_CLIENT_ID', None)
-JD_CLIENT_SECRET = getattr(settings, 'JDOODLE_CLIENT_SECRET', None)
 JD_EXECUTE_URL = "https://api.jdoodle.com/v1/execute"
+
+
+# Failures of the runner itself, not of the student's code. These must never be
+# recorded as a wrong submission.
+SERVICE_ERRORS = {
+    'not_configured': "The code runner isn't set up yet. Please try again later.",
+    'quota': "The code runner has reached its daily limit. Please try again tomorrow.",
+    'unavailable': "The code runner is unavailable right now. Please try again in a minute.",
+}
+# Stop well before the web server's own request timeout
+MAX_JUDGE_SECONDS = 75
+
+
+def _service_error(kind, details=''):
+    return {'output': '', 'error': SERVICE_ERRORS[kind], 'details': details, 'service_error': True}
 
 
 def _strip_type_annotations(code):
@@ -286,7 +303,7 @@ __args = []
 for __ln in __raw.splitlines():
     __ln = __ln.strip()
     if not __ln: continue
-    __match = __re.match(r'^[A-Za-z_]\w*\s*=\s*(.*)', __ln)
+    __match = __re.match(r'^[A-Za-z_]\\w*\\s*=\\s*(.*)', __ln)
     if __match:
         __ln = __match.group(1)
     __args.append(__parse_arg(__ln))
@@ -489,7 +506,7 @@ def run_code(request, slug):
             return JsonResponse({
                 'error': result['error'],
                 'details': result.get('details', '')
-            }, status=500)
+            }, status=503 if result.get('service_error') else 400)
         
         output = result['output']
         expected = tc.expected_output.strip()
@@ -543,95 +560,90 @@ def submit_code(request, slug):
     if not test_cases.exists():
         return JsonResponse({'error': 'No test cases available'}, status=400)
     
-    # Create submission record
-    submission = Submission.objects.create(
-        problem=problem,
-        user=request.user,
-        code=code,
-        language=language,
-        status='running',
-        total_test_cases=test_cases.count()
-    )
-    
-    # Update user progress attempts
-    user_progress, _ = UserProblemProgress.objects.get_or_create(
-        user=request.user,
-        problem=problem
-    )
-    user_progress.attempts += 1
-    if user_progress.status == 'not_attempted':
-        user_progress.status = 'attempted'
-    user_progress.save()
-    
-    # Execute code against all test cases
+    total_test_cases = test_cases.count()
     passed_count = 0
     max_execution_time = None
     max_memory_used = None
     failed_test_case = None
-    error_occurred = False
+    status = 'accepted'
     error_message = ''
-    
+    started = time.monotonic()
+
+    # Stop at the first failure: later cases can't change the verdict, and each one
+    # is a call to the runner (slow, and counted against its daily quota).
     for idx, tc in enumerate(test_cases):
+        if time.monotonic() - started > MAX_JUDGE_SECONDS:
+            return JsonResponse({'error': SERVICE_ERRORS['unavailable']}, status=503)
+
         result = execute_code_jdoodle(code, language, tc.input_data)
-        
+
+        if result.get('service_error'):
+            # Not the student's fault: record nothing, count no attempt
+            return JsonResponse({'error': result['error']}, status=503)
+
         if result['error']:
-            error_occurred = True
-            error_message = result['error']
-            if 'compilation' in result['error'].lower():
-                submission.status = 'compilation_error'
-            elif 'timeout' in result['error'].lower() or 'time limit' in result['error'].lower():
-                submission.status = 'time_limit_exceeded'
+            lowered = result['error'].lower()
+            if 'compilation' in lowered:
+                status = 'compilation_error'
+            elif 'timeout' in lowered or 'time limit' in lowered:
+                status = 'time_limit_exceeded'
             else:
-                submission.status = 'runtime_error'
-            submission.error_message = error_message
+                status = 'runtime_error'
+            error_message = (result.get('details') or result['error']).strip()[:4000]
             break
 
         execution_time = result.get('execution_time')
         memory_used = result.get('memory_used')
         if execution_time is not None:
-            max_execution_time = execution_time if max_execution_time is None else max(max_execution_time, execution_time)
+            max_execution_time = max(max_execution_time or 0, execution_time)
         if memory_used is not None:
-            max_memory_used = memory_used if max_memory_used is None else max(max_memory_used, memory_used)
-        
+            max_memory_used = max(max_memory_used or 0, memory_used)
+
         output = result['output']
         expected = tc.expected_output.strip()
-        
+
         if outputs_match(output, expected, problem=problem, test_input=tc.input_data):
             passed_count += 1
-        else:
-            if not failed_test_case:
-                failed_test_case = {
-                    'test_case_number': idx + 1,
-                    'input': tc.input_data if tc.is_sample else 'Hidden',
-                    'expected': expected if tc.is_sample else 'Hidden',
-                    'output': output,
-                    'is_sample': tc.is_sample
-                }
-    
-    # Update submission results
-    submission.passed_test_cases = passed_count
-    submission.execution_time = max_execution_time
-    submission.memory_used = max_memory_used
-    
-    if not error_occurred:
-        if passed_count == test_cases.count():
-            submission.status = 'accepted'
-            
-            # Update user progress to solved
-            if user_progress.status != 'solved':
-                user_progress.status = 'solved'
-                user_progress.first_solved = timezone.now()
-            
-            # Update problem statistics
-            Problem.objects.filter(pk=problem.pk).update(total_accepted=F('total_accepted') + 1)
-        else:
-            submission.status = 'wrong_answer'
-    
-    # Update problem statistics
-    Problem.objects.filter(pk=problem.pk).update(total_submissions=F('total_submissions') + 1)
-    user_progress.save()
-    submission.save()
-    
+            continue
+
+        status = 'wrong_answer'
+        failed_test_case = {
+            'test_case_number': idx + 1,
+            'input': tc.input_data if tc.is_sample else 'Hidden',
+            'expected': expected if tc.is_sample else 'Hidden',
+            # A hidden case's output would let the student read out its input
+            'output': output if tc.is_sample else 'Hidden',
+            'is_sample': tc.is_sample
+        }
+        break
+
+    accepted = status == 'accepted'
+    with transaction.atomic():
+        submission = Submission.objects.create(
+            problem=problem,
+            user=request.user,
+            code=code,
+            language=language,
+            status=status,
+            total_test_cases=total_test_cases,
+            passed_test_cases=passed_count,
+            execution_time=max_execution_time,
+            memory_used=max_memory_used,
+            error_message=error_message,
+        )
+        user_progress, _ = UserProblemProgress.objects.get_or_create(user=request.user, problem=problem)
+        user_progress.attempts += 1
+        if accepted and user_progress.status != 'solved':
+            user_progress.status = 'solved'
+            user_progress.first_solved = timezone.now()
+        elif user_progress.status == 'not_attempted':
+            user_progress.status = 'attempted'
+        user_progress.save()
+        Problem.objects.filter(pk=problem.pk).update(
+            total_submissions=F('total_submissions') + 1,
+            total_accepted=F('total_accepted') + (1 if accepted else 0),
+        )
+
     # Prepare response
     response_data = {
         'success': True,
@@ -639,7 +651,7 @@ def submit_code(request, slug):
         'status': submission.status,
         'status_display': submission.get_status_display(),
         'passed_test_cases': passed_count,
-        'total_test_cases': test_cases.count(),
+        'total_test_cases': total_test_cases,
         'accepted': submission.status == 'accepted'
     }
     
@@ -648,8 +660,8 @@ def submit_code(request, slug):
     elif submission.status == 'wrong_answer' and failed_test_case:
         response_data['message'] = f'Wrong Answer on test case {failed_test_case["test_case_number"]}'
         response_data['failed_test_case'] = failed_test_case
-    elif error_occurred:
-        response_data['message'] = f'Error: {error_message}'
+    elif error_message:
+        response_data['message'] = submission.get_status_display()
         response_data['error_message'] = error_message
     
     return JsonResponse(response_data)
@@ -723,12 +735,11 @@ def execute_code_jdoodle(code, language, stdin):
                 'details': f'Mock executor currently only supports python3, requested: {language}'
             }
             
-    if not (JD_CLIENT_ID and JD_CLIENT_SECRET):
-        return {
-            'output': '',
-            'error': 'JDoodle credentials not configured',
-            'details': ''
-        }
+    client_id = getattr(settings, 'JDOODLE_CLIENT_ID', '')
+    client_secret = getattr(settings, 'JDOODLE_CLIENT_SECRET', '')
+    if not (client_id and client_secret):
+        logger.error("JDoodle credentials are not configured")
+        return _service_error('not_configured')
     
     script = code
     stdin_value = stdin
@@ -741,8 +752,8 @@ def execute_code_jdoodle(code, language, stdin):
             stdin_value = ""
 
     payload = {
-        "clientId": JD_CLIENT_ID,
-        "clientSecret": JD_CLIENT_SECRET,
+        "clientId": client_id,
+        "clientSecret": client_secret,
         "script": script,
         "language": language,
         "versionIndex": "0",
@@ -757,28 +768,19 @@ def execute_code_jdoodle(code, language, stdin):
             'error': 'Time Limit Exceeded',
             'details': 'Request timed out after 15 seconds'
         }
-    except requests.RequestException as e:
-        return {
-            'output': '',
-            'error': f'Execution error: {str(e)}',
-            'details': ''
-        }
-    
+    except requests.RequestException:
+        logger.exception("JDoodle request failed")
+        return _service_error('unavailable')
+
     if response.status_code != 200:
-        return {
-            'output': '',
-            'error': f'JDoodle API error (status {response.status_code})',
-            'details': response.text
-        }
+        logger.error("JDoodle HTTP %s: %s", response.status_code, response.text[:300])
+        return _service_error('quota' if response.status_code == 429 else 'unavailable')
 
     try:
         result = response.json()
     except ValueError:
-        return {
-            'output': '',
-            'error': 'Invalid response from code execution service',
-            'details': response.text[:500]
-        }
+        logger.error("JDoodle returned a non-JSON body: %s", response.text[:300])
+        return _service_error('unavailable', response.text[:500])
 
     status_code = result.get('statusCode')
     details = (result.get('error', '') or result.get('output', '')).strip()

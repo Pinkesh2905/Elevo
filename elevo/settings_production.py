@@ -22,3 +22,7 @@ SECURE_HSTS_PRELOAD = True
 # Keep social out of default institutional sales path.
 SALES_DEMO_MODE = env.bool("SALES_DEMO_MODE", default=True)
 SHOW_SOCIAL_IN_SALES_DEMO = env.bool("SHOW_SOCIAL_IN_SALES_DEMO", default=False)
+
+# The mock executor runs submitted code inside the web server, with access to its
+# secrets. It is a local-development tool; never allow it here, whatever the env says.
+USE_MOCK_EXECUTOR = False

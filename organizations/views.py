@@ -7,6 +7,7 @@ from django.contrib import messages
 from django.http import JsonResponse, HttpResponse
 from django.utils import timezone
 from django.db.models import Q, Count
+from django.core.exceptions import ValidationError
 from django.db import transaction
 
 from .models import (
@@ -30,7 +31,11 @@ from .tenant import get_org_user_ids, scope_queryset_to_org
 import secrets
 import csv
 import io
+import logging
 from datetime import timedelta
+
+
+logger = logging.getLogger(__name__)
 
 
 def _audit(action, organization=None, actor=None, target_user=None, details=None):
@@ -177,6 +182,16 @@ def create_org(request):
 
         if not name:
             messages.error(request, "Organization name is required.")
+            return render(request, 'organizations/create.html')
+
+        # objects.create() skips field validation, and Postgres rejects over-long values
+        try:
+            Organization(
+                name=name, website=website, email=email, verified_domain=verified_domain, slug='x', admin=request.user,
+            ).clean_fields(exclude=['slug'])
+        except ValidationError as exc:
+            for field, errors in exc.message_dict.items():
+                messages.error(request, f"{field.replace('_', ' ').capitalize()}: {errors[0]}")
             return render(request, 'organizations/create.html')
 
         if Organization.objects.filter(name__iexact=name).exists():
@@ -384,8 +399,9 @@ def _send_invitation_email(request, invite):
             fail_silently=False,
         )
         return True, f"Invitation sent to {email}!"
-    except Exception as e:
-        return False, f"Invitation record created, but email could not be sent: {str(e)}"
+    except Exception:
+        logger.exception("Invitation email failed (invite id=%s)", invite.pk)
+        return False, f"The invitation was created, but the email to {email} couldn't be sent. Share this link instead: {invite_url}"
 
 
 @login_required
@@ -402,6 +418,9 @@ def invite_student(request):
     role = request.POST.get('role', 'STUDENT').strip().upper()
     if role not in {'ADMIN', 'TRAINER', 'STUDENT'}:
         role = 'STUDENT'
+    if role == 'ADMIN' and _normalized_membership_role(request.user_membership) != 'OWNER':
+        messages.error(request, "Only the organization Owner can invite Admins.")
+        return redirect('organizations:members')
 
     if not email:
         messages.error(request, "Email address is required.")
@@ -412,7 +431,7 @@ def invite_student(request):
         return redirect('organizations:members')
 
     # Check if already a member
-    if Membership.objects.filter(organization=org, user__email=email, is_active=True).exists():
+    if Membership.objects.filter(organization=org, user__email__iexact=email, is_active=True).exists():
         messages.warning(request, f"{email} is already a member of your organization.")
         return redirect('organizations:members')
 
@@ -496,7 +515,7 @@ def join_org(request, token):
 
     # Enforce invitee email boundary
     if request.user.email.lower() != invite.email.lower():
-        messages.error(request, "This invitation is linked to a different email account.")
+        messages.error(request, "This invitation is linked to a different email account. Sign in with that email to accept it.")
         return redirect('home')
 
     # Check if already a member
@@ -504,9 +523,15 @@ def join_org(request, token):
     if existing:
         if existing.is_active:
             messages.info(request, f"You are already a member of {org.name}.")
+        elif not org.can_add_members:
+            messages.error(request, f"{org.name} has reached its member limit. Contact the organization admin.")
+            return redirect('home')
         else:
+            # Rejoining: the role on this invitation applies, not the one they left with
             existing.is_active = True
-            existing.save(update_fields=['is_active'])
+            if invite.role in {'ADMIN', 'TRAINER', 'STUDENT'}:
+                existing.role = invite.role
+            existing.save(update_fields=['is_active', 'role'])
             messages.success(request, f"Welcome back to {org.name}!")
         invite.status = 'ACCEPTED'
         invite.save(update_fields=['status'])
@@ -566,6 +591,13 @@ def remove_member(request, membership_id):
 
     if membership.user == request.user_org.admin:
         messages.error(request, "You cannot remove the organization owner.")
+        return redirect('organizations:members')
+
+    # Same rule as bulk removal: only someone below you in the hierarchy
+    actor_role = _normalized_membership_role(request.user_membership)
+    target_role = _normalized_membership_role(membership)
+    if ROLE_HIERARCHY.get(target_role, 0) >= ROLE_HIERARCHY.get(actor_role, 0):
+        messages.error(request, "You cannot remove a member with equal or higher privilege.")
         return redirect('organizations:members')
 
     membership.is_active = False
@@ -707,7 +739,9 @@ def bulk_invite_students(request):
     created_count = 0
     skipped_count = 0
     errors = []
-    
+    to_email = []
+    is_owner = _normalized_membership_role(request.user_membership) == "OWNER"
+
     # Use atomicity for the batch
     with transaction.atomic():
         for idx, row in enumerate(reader, start=2):
@@ -715,7 +749,8 @@ def bulk_invite_students(request):
             name = (row.get(headers.get("name", "name")) or "").strip()
             role = (row.get(headers.get("role", "role")) or "STUDENT").strip().upper()
             
-            if role not in {"ADMIN", "TRAINER", "STUDENT"}:
+            # As with single invites, only the Owner can create Admins
+            if role not in {"ADMIN", "TRAINER", "STUDENT"} or (role == "ADMIN" and not is_owner):
                 role = "STUDENT"
 
             if not email or "@" not in email:
@@ -728,11 +763,11 @@ def bulk_invite_students(request):
                 continue
 
             # Skip if already a member
-            if Membership.objects.filter(organization=org, user__email=email, is_active=True).exists():
+            if Membership.objects.filter(organization=org, user__email__iexact=email, is_active=True).exists():
                 skipped_count += 1
                 continue
 
-            user = User.objects.filter(email=email).first()
+            user = User.objects.filter(email__iexact=email).order_by('id').first()
             
             # If user doesn't exist AND name is provided, auto-create a deactivated user
             # They will set password on first login/activation
@@ -757,10 +792,11 @@ def bulk_invite_students(request):
 
             if user:
                 # Add directly to org if user exists (or was just created)
-                Membership.objects.get_or_create(
+                # (update_or_create so a former member is actually reactivated)
+                Membership.objects.update_or_create(
                     user=user,
                     organization=org,
-                    defaults={'role': role, 'invited_by': request.user}
+                    defaults={'role': role, 'invited_by': request.user, 'is_active': True}
                 )
                 _audit("MEMBER_ADDED", organization=org, actor=request.user, target_user=user, details={"bulk": True, "role": role})
                 created_count += 1
@@ -777,11 +813,18 @@ def bulk_invite_students(request):
                 )
                 if created:
                     _audit("INVITE_SENT", organization=org, actor=request.user, details={"email": email, "role": role, "bulk": True})
-                    # Send invitation email
-                    _send_invitation_email(request, invite)
+                    to_email.append(invite)
                     created_count += 1
                 else:
                     skipped_count += 1
+
+    # Email after the transaction: slow network calls shouldn't hold it open, and one
+    # failure means the rest would fail (and wait) the same way.
+    for sent, invite in enumerate(to_email):
+        ok, _ = _send_invitation_email(request, invite)
+        if not ok:
+            messages.warning(request, f"{len(to_email) - sent} invitation email(s) couldn't be sent. The invitations are saved on the members page.")
+            break
 
     messages.success(request, f"Processed CSV: {created_count} invited/added, {skipped_count} skipped.")
     if errors:
@@ -1265,6 +1308,12 @@ def _risk_summary(students):
     return summary
 
 
+def _csv_text(value):
+    """Stop a spreadsheet from running a user-supplied value as a formula."""
+    value = str(value or "")
+    return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
 @login_required
 @org_role_required("OWNER", "ADMIN", "TRAINER")
 def export_analytics_csv(request):
@@ -1291,8 +1340,8 @@ def export_analytics_csv(request):
     ])
     for s in students:
         writer.writerow([
-            s["full_name"],
-            s["email"],
+            _csv_text(s["full_name"]),
+            _csv_text(s["email"]),
             s["role"],
             s["joined_at"].strftime("%Y-%m-%d") if s.get("joined_at") else "",
             s["quizzes_taken"],
@@ -1358,7 +1407,10 @@ def ai_cost_dashboard(request):
         compute_quota_usage,
     )
     org = request.user_org
-    days = int(request.GET.get("days", 30))
+    try:
+        days = int(request.GET.get("days", 30))
+    except ValueError:
+        days = 30
     days = min(max(days, 7), 90)  # clamp 7–90
 
     cost_summary = compute_ai_cost_summary(org, days=days)

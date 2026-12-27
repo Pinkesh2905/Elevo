@@ -2,6 +2,7 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth import logout
 from django.contrib import messages
+from django.core.cache import cache
 from django.db.utils import OperationalError, ProgrammingError
 from django.db.models import Q
 from django.urls import reverse
@@ -54,19 +55,25 @@ def home(request):
         elif role == 'ADMIN':
             return redirect('users:admin_dashboard')
 
-    # Fetch real statistics for the landing page
-    stats = {
-        'total_problems': _safe_count(Problem.objects.filter(is_active=True)),
-        'total_companies': _safe_count(Company.objects.all()),
-        'total_questions': _safe_count(AptitudeProblem.objects.all()),
-        'active_users': _safe_count(User.objects.all()),
-    }
+    return render(request, 'index.html', {'stats': _landing_stats()})
 
-    return render(request, 'index.html', {'stats': stats})
+
+def _landing_stats():
+    """Real numbers for the landing page, cached because every visitor needs them."""
+    stats = cache.get('landing_stats')
+    if stats is None:
+        stats = {
+            'total_problems': _safe_count(Problem.objects.filter(is_active=True)),
+            'total_companies': _safe_count(Company.objects.all()),
+            'total_questions': _safe_count(AptitudeProblem.objects.all()),
+            'active_users': _safe_count(User.objects.filter(is_active=True)),
+        }
+        cache.set('landing_stats', stats, 300)
+    return stats
 
 
 def landing(request):
-    return render(request, 'index.html')
+    return render(request, 'index.html', {'stats': _landing_stats()})
 
 
 # --- Logout View ---
@@ -119,7 +126,7 @@ def search(request):
             Q(first_name__icontains=query) |
             Q(last_name__icontains=query) |
             Q(profile__bio__icontains=query)
-        ).select_related('profile').distinct()
+        ).select_related('profile').distinct()[:30]
 
         # Search posts by content, hashtags, or author
         posts = Post.objects.filter(
@@ -128,7 +135,7 @@ def search(request):
             Q(hashtags__name__icontains=query)
         ).distinct().select_related(
             'author', 'author__profile'
-        ).prefetch_related('likes', 'comments', 'shares')
+        ).prefetch_related('likes', 'comments', 'shares').order_by('-created_at')[:30]
 
     context = {
         'query': query,

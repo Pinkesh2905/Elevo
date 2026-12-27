@@ -54,6 +54,10 @@ class AptitudeProblem(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
 
+    def get_options(self):
+        """(letter, text) pairs, in order, for rendering answer choices."""
+        return [("A", self.option_a), ("B", self.option_b), ("C", self.option_c), ("D", self.option_d)]
+
     def __str__(self):
         return f"Problem in {self.topic.name} [{self.difficulty}]"
 

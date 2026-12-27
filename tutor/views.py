@@ -1,5 +1,6 @@
 from urllib.parse import urlencode
 import json
+import logging
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, user_passes_test
@@ -12,8 +13,12 @@ from django.urls import reverse
 from aptitude.forms import AptitudeCategoryForm, AptitudeProblemForm, AptitudeTopicForm, PracticeSetForm
 from aptitude.models import AptitudeCategory, AptitudeProblem, AptitudeTopic, PracticeSet
 from mock_interview.models import MockInterviewSession
+from mock_interview.views import split_feedback
 from practice.forms import CodeTemplateFormSet, CompanyForm, ProblemForm, TestCaseFormSet, TopicForm
 from practice.models import Company, Problem, Topic
+
+
+logger = logging.getLogger(__name__)
 
 
 def is_tutor(user):
@@ -406,10 +411,11 @@ def tutor_content_create_update(request):
             else:
                 messages.error(request, "Invalid content type.")
 
-    except IntegrityError as exc:
-        messages.error(request, f"Database error: {exc}")
-    except Exception as exc:
-        messages.error(request, f"Unexpected error: {exc}")
+    except IntegrityError:
+        messages.error(request, "Something with that name or number already exists.")
+    except Exception:
+        logger.exception("Saving tutor content failed (%s)", content_type)
+        messages.error(request, "That couldn't be saved. Please check the form and try again.")
 
     return _redirect_to_dashboard(tab=tab, show=show)
 
@@ -552,8 +558,10 @@ def tutor_review_interview_detail(request, session_id):
         tutor_score = (request.POST.get("tutor_score") or "").strip()
         next_status = request.POST.get("status")
 
-        if tutor_feedback:
-            session.overall_feedback = tutor_feedback
+        # Keep the AI feedback: tutor notes are stored alongside it, not over it
+        ai_feedback, previous_notes = split_feedback(session)
+        if tutor_feedback != previous_notes:
+            session.overall_feedback = json.dumps({**ai_feedback, "tutor_feedback": tutor_feedback})
 
         if tutor_score:
             try:
@@ -589,5 +597,6 @@ def tutor_review_interview_detail(request, session_id):
             "session": session,
             "turns": turns,
             "interview_metrics": interview_metrics,
+            "tutor_feedback": split_feedback(session)[1],
         },
     )

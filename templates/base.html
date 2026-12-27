@@ -13,6 +13,18 @@
     <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700;800;900&family=Inter:wght@300;400;500;600;700&family=Outfit:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet" />
 
+    <!-- Brand icons + link previews -->
+    <link rel="icon" href="{% static 'core/images/elevo-icon.svg' %}" type="image/svg+xml">
+    <link rel="alternate icon" href="{% static 'core/images/favicon-32.png' %}" type="image/png" sizes="32x32">
+    <link rel="apple-touch-icon" href="{% static 'core/images/apple-touch-icon.png' %}">
+    <meta name="theme-color" content="#020617">
+    <meta property="og:site_name" content="Elevo">
+    <meta property="og:type" content="website">
+    <meta property="og:title" content="Elevo: AI-powered placement prep">
+    <meta property="og:description" content="Coding practice, aptitude tests and AI mock interviews in one place.">
+    <meta property="og:image" content="{{ request.scheme }}://{{ request.get_host }}{% static 'core/images/og-banner.jpg' %}">
+    <meta name="twitter:card" content="summary_large_image">
+
     <meta name="description" content="Elevo: Master coding interviews with practice problems, aptitude tests, and AI-powered mock interviews." />
     
     <script src="https://cdn.tailwindcss.com?plugins=forms,typography,container-queries"></script>
@@ -99,11 +111,9 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/ScrollTrigger.min.js"></script>
 
     <!-- Alpine.js for Interactivity -->
-    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"></script>
     
     <!-- Visual Depth -->
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/vanta@latest/dist/vanta.net.min.js"></script>
     
     <script>
         if (localStorage.theme === 'light') {
@@ -210,11 +220,8 @@
         <div class="max-w-7xl mx-auto px-6 w-full flex items-center justify-between">
             
             <!-- Branding -->
-            <a href="{% url 'home' %}" class="flex items-center gap-3 group">
-                <div class="h-10 w-10 rounded-xl bg-gradient-to-br from-primary to-primary-dim flex items-center justify-center shadow-lg shadow-primary/20 transition-transform group-hover:scale-110">
-                    <span class="material-symbols-outlined text-white font-bold text-xl">terminal</span>
-                </div>
-                <span class="text-2xl font-black text-slate-900 dark:text-white font-headline italic tracking-tighter uppercase group-hover:text-primary transition-colors">Elevo</span>
+            <a href="{% url 'home' %}" aria-label="Elevo home" class="flex shrink-0 items-center gap-2.5 mr-4 group">
+                {% include "partials/brand.html" %}
             </a>
 
             <!-- Desktop Links -->
@@ -387,7 +394,7 @@
                 {% else %}
                 <div class="hidden md:flex items-center gap-4">
                     <a href="{% url 'login' %}" class="text-sm font-bold text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:text-white transition-colors">Login</a>
-                    <a href="{% url 'users:signup' %}" class="h-10 px-6 rounded-full bg-white text-slate-950 text-[10px] font-black uppercase tracking-widest hover:bg-cyan-500 hover:text-slate-900 dark:hover:text-white transition-all flex items-center">
+                    <a href="{% url 'users:signup' %}" class="h-10 px-6 rounded-full bg-slate-950 text-white dark:bg-white dark:text-slate-950 text-[10px] font-black uppercase tracking-widest hover:bg-cyan-500 dark:hover:bg-cyan-500 hover:text-white dark:hover:text-white transition-all flex items-center">
                         Initiate Registration
                     </a>
                 </div>
@@ -630,11 +637,8 @@
                 
                 <!-- Brand Meta -->
                 <div class="md:col-span-4 space-y-6">
-                    <div class="flex items-center gap-3">
-                        <div class="h-10 w-10 rounded-xl bg-gradient-to-br from-primary to-primary-dim flex items-center justify-center shadow-lg shadow-primary/20">
-                            <span class="material-symbols-outlined text-white font-bold text-xl">terminal</span>
-                        </div>
-                        <h3 class="text-2xl font-black text-slate-900 dark:text-white font-headline italic tracking-tighter uppercase">Elevo</h3>
+                    <div class="flex items-center gap-2.5">
+                        {% include "partials/brand.html" %}
                     </div>
                     <p class="text-sm text-slate-500 font-medium leading-relaxed">
                         The elite ecosystem for technical mastery. Real-world challenges, data-backed interview simulations, and a collective for high-performing architects.
@@ -824,7 +828,7 @@
                             <i class="ri-login-box-line text-cyan-400"></i>
                             Login
                         </a>
-                        <a href="{% url 'users:signup' %}" class="flex items-center justify-center gap-2 rounded-2xl bg-white px-5 py-4 text-base font-black uppercase tracking-[0.18em] text-slate-950 transition-all hover:bg-cyan-500 hover:text-slate-900 dark:hover:text-white">
+                        <a href="{% url 'users:signup' %}" class="flex items-center justify-center gap-2 rounded-2xl bg-slate-950 px-5 py-4 text-base font-black uppercase tracking-[0.18em] text-white transition-all hover:bg-cyan-500 dark:bg-white dark:text-slate-950 dark:hover:bg-cyan-500 dark:hover:text-white">
                             <i class="ri-user-add-line"></i>
                             Registration
                         </a>
@@ -911,7 +915,10 @@
             // Vanta.js Initialization
             let vantaEffect;
             function initVanta() {
-                if (document.getElementById('vanta-bg')) {
+                // Decoration only: a blocked CDN or missing WebGL must not stop the
+                // code below (theme toggle, toast messages, unread badge).
+                if (typeof VANTA === 'undefined' || !document.getElementById('vanta-bg')) return;
+                try {
                     if (vantaEffect) vantaEffect.destroy();
                     const isDark = document.documentElement.classList.contains('dark');
                     vantaEffect = VANTA.NET({
@@ -929,10 +936,25 @@
                         maxDistance: 18.00,
                         spacing: 16.00
                     });
+                } catch (e) {
+                    vantaEffect = null;
                 }
             }
-            initVanta();
-            
+            // Fetched after the page is usable, in order, and only if this page shows it
+            if (document.getElementById('vanta-bg') && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+                const load = (src) => new Promise((resolve, reject) => {
+                    const tag = document.createElement('script');
+                    tag.src = src;
+                    tag.onload = resolve;
+                    tag.onerror = reject;
+                    document.head.appendChild(tag);
+                });
+                load('https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js')
+                    .then(() => load('https://cdn.jsdelivr.net/npm/vanta@0.5.24/dist/vanta.net.min.js'))
+                    .then(initVanta)
+                    .catch(() => {});
+            }
+
             // Theme Toggle Logic
             const themeToggleBtn = document.getElementById('theme-toggle');
             const darkIcon = document.getElementById('theme-toggle-dark-icon');
@@ -987,6 +1009,7 @@
             // Unread Handler
             {% if user.is_authenticated %}
             function checkIntelligence() {
+                if (document.hidden) return; // idle tabs shouldn't keep the server awake
                 fetch('/chat/unread-count/', { headers: { 'X-Requested-With': 'XMLHttpRequest' } })
                 .then(r => r.json())
                 .then(data => {
@@ -1004,6 +1027,7 @@
             }
             checkIntelligence();
             setInterval(checkIntelligence, 60000);
+            document.addEventListener('visibilitychange', checkIntelligence);
             {% endif %}
 
             // Symbol Generator
@@ -1036,5 +1060,6 @@
             }
         });
     </script>
+    {% block extra_js %}{% endblock %}
 </body>
 </html>

@@ -3,7 +3,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import environ
-import nltk
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -136,12 +135,13 @@ ROOT_URLCONF = "elevo.urls"
 
 CORS_ALLOWED_ORIGINS = env.list(
     "CORS_ALLOWED_ORIGINS",
+    # Local front-ends only while developing; never trust them in production.
     default=[
         "http://localhost:3000",
         "http://localhost:8080",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:8080",
-    ],
+    ] if DEBUG else [],
 )
 CORS_ALLOW_CREDENTIALS = True
 
@@ -168,6 +168,12 @@ ASGI_APPLICATION = "elevo.asgi.application"
 DATABASES = {
     "default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}")
 }
+if DATABASES["default"]["ENGINE"].endswith("postgresql"):
+    # Reuse connections (a new TLS connection per request is slow) but check them
+    # first, since Neon closes idle ones. Its pooler doesn't keep server-side cursors.
+    DATABASES["default"]["CONN_MAX_AGE"] = env.int("DB_CONN_MAX_AGE", default=60)
+    DATABASES["default"]["CONN_HEALTH_CHECKS"] = True
+    DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -211,11 +217,13 @@ EMAIL_PORT = env.int("EMAIL_PORT", default=587)
 EMAIL_USE_TLS = env.bool("EMAIL_USE_TLS", default=True)
 EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
+# Never block a request for long on a dead mail server (SMTP is blocked on Render's free plan).
+EMAIL_TIMEOUT = env.int("EMAIL_TIMEOUT", default=10)
+# Used by elevo.email_backends.HttpApiEmailBackend (HTTPS email API: "brevo" or "resend")
+EMAIL_API_PROVIDER = env("EMAIL_API_PROVIDER", default="brevo")
+EMAIL_API_KEY = env("EMAIL_API_KEY", default="")
 DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="webmaster@localhost")
 
-NLTK_DATA_DIR = os.path.join(BASE_DIR, "nltk_data")
-if os.path.exists(NLTK_DATA_DIR):
-    nltk.data.path.append(NLTK_DATA_DIR)
 
 JDOODLE_CLIENT_ID = env("JDOODLE_CLIENT_ID", default="")
 JDOODLE_CLIENT_SECRET = env("JDOODLE_CLIENT_SECRET", default="")
@@ -271,3 +279,21 @@ DATA_UPLOAD_MAX_NUMBER_FIELDS = 1000
 # Security
 CSRF_COOKIE_NAME = "csrftoken"
 CSRF_COOKIE_HTTPONLY = False
+
+# ---------- Logging ----------
+# Django only logs errors to the console when DEBUG is on, so on a host like Render
+# a 500 would leave no traceback anywhere. Always log to stderr.
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"plain": {"format": "%(levelname)s %(name)s: %(message)s"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "plain"}},
+    "root": {"handlers": ["console"], "level": "WARNING"},
+    "loggers": {
+        "django": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "django.security.DisallowedHost": {"handlers": [], "propagate": False},
+    },
+}
+
+# Largest chat attachment accepted (bytes)
+CHAT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024

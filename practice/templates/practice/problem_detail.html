@@ -305,6 +305,17 @@ function getCsrfToken() {
   return '{{ csrf_token }}';
 }
 
+// Program output is untrusted text: show it, never run it (and keep things like vector<int> visible)
+function esc(value) {
+  const node = document.createElement('div');
+  node.textContent = value === null || value === undefined ? '' : String(value);
+  return node.innerHTML;
+}
+
+function errorDetails(text) {
+  return text ? `<pre class="rounded-xl border border-rose-500/20 bg-rose-500/5 p-4 text-[11px] leading-relaxed text-rose-300 whitespace-pre-wrap break-words overflow-x-auto">${esc(text)}</pre>` : '';
+}
+
 function setLoading(action, loading) {
   const runBtn = document.getElementById('run-btn');
   const submitBtn = document.getElementById('submit-btn');
@@ -374,7 +385,7 @@ async function runOrSubmit(action) {
     const data = await res.json();
 
     if (!res.ok) {
-      showResult(`<p class="text-rose-400 text-xs font-bold">${data.error || 'System Malfunction'}</p>`, '');
+      showResult(`<p class="text-rose-400 text-xs font-bold">${esc(data.error || 'Something went wrong. Please try again.')}</p>`, errorDetails(data.details));
       return;
     }
 
@@ -392,9 +403,9 @@ async function runOrSubmit(action) {
                 <span class="material-symbols-outlined text-sm">${r.passed ? 'check_circle' : 'cancel'}</span>
             </p>
             <div class="space-y-1.5 font-mono">
-                <div class="flex gap-2"><span class="text-slate-500">In:</span> <span class="text-slate-300">${r.input}</span></div>
-                <div class="flex gap-2"><span class="text-slate-500">Exp:</span> <span class="text-slate-300">${r.expected}</span></div>
-                <div class="flex gap-2"><span class="text-slate-500">Out:</span> <span class="${r.passed ? 'text-emerald-300' : 'text-rose-300'} font-bold">${r.output}</span></div>
+                <div class="flex gap-2"><span class="text-slate-500">In:</span> <span class="text-slate-300">${esc(r.input)}</span></div>
+                <div class="flex gap-2"><span class="text-slate-500">Exp:</span> <span class="text-slate-300">${esc(r.expected)}</span></div>
+                <div class="flex gap-2"><span class="text-slate-500">Out:</span> <span class="${r.passed ? 'text-emerald-300' : 'text-rose-300'} font-bold">${esc(r.output)}</span></div>
             </div>
           </div>`;
       });
@@ -405,7 +416,8 @@ async function runOrSubmit(action) {
         ? `<div class="flex items-center gap-3"><div class="w-10 h-10 rounded-xl bg-secondary text-surface flex items-center justify-center shadow-lg shadow-secondary/20"><span class="material-symbols-outlined text-xl">emoji_events</span></div><div><p class="text-secondary font-black uppercase tracking-widest text-[10px]">Challenge Accepted</p><p class="text-slate-300 text-xs font-bold mt-0.5">${data.passed_test_cases}/${data.total_test_cases} Cases Decoded Correctly</p></div></div>`
         : `<div class="flex items-center gap-3"><div class="w-10 h-10 rounded-xl bg-rose-500 text-white flex items-center justify-center shadow-lg shadow-rose-500/20"><span class="material-symbols-outlined text-xl">cancel</span></div><div><p class="text-rose-400 font-black uppercase tracking-widest text-[10px]">${data.status_display}</p><p class="text-slate-300 text-xs font-bold mt-0.5">${data.passed_test_cases}/${data.total_test_cases} Cases Passed</p></div></div>`;
 
-      let body = `<div class="text-[11px] text-slate-400 font-medium leading-relaxed">${data.message || ''}</div>`;
+      let body = `<div class="text-[11px] text-slate-400 font-medium leading-relaxed">${esc(data.message || '')}</div>`;
+      if (data.error_message) body += `<div class="mt-4">${errorDetails(data.error_message)}</div>`;
       if (data.failed_test_case) {
         body += `
           <div class="mt-4 rounded-xl border border-rose-500/20 bg-rose-500/10 p-4 text-[10px] font-black text-rose-400 uppercase tracking-widest flex items-center gap-2">
