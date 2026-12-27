@@ -1,7 +1,9 @@
 import json
 import os
+import threading
 import time
 
+from django.conf import settings
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -12,6 +14,8 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils.dateparse import parse_datetime
 from django.utils import timezone
 
+from PIL import Image, UnidentifiedImageError
+
 from .models import ChatThread, Message, MessageReaction
 
 
@@ -19,6 +23,67 @@ PRESENCE_TTL_SECONDS = 75
 THREAD_ACTIVITY_TTL_SECONDS = 45
 STREAM_POLL_INTERVAL_SECONDS = 2
 STREAM_KEEPALIVE_SECONDS = 15
+# A stream holds a server thread for as long as it is open. End each one after a
+# while (the browser reconnects from the last message id, so nothing is lost) and
+# cap how many run at once. Over the cap, a request does one poll and returns,
+# which degrades to plain polling instead of freezing the site for everyone.
+STREAM_MAX_SECONDS = 50
+MAX_CONCURRENT_STREAMS = 8
+_stream_slots = threading.BoundedSemaphore(MAX_CONCURRENT_STREAMS)
+
+# Types a browser would run as a page if opened from our own domain.
+BLOCKED_UPLOAD_EXTENSIONS = {
+    'html', 'htm', 'xhtml', 'shtml', 'svg', 'xml', 'js', 'mjs', 'php', 'exe', 'bat', 'cmd', 'msi', 'scr', 'ps1', 'sh',
+}
+
+
+def _stream_response(poll):
+    """
+    Serve `poll()` (a generator of SSE chunks for one check) as a bounded event stream.
+    """
+    def event_stream():
+        has_slot = _stream_slots.acquire(blocking=False)
+        started = last_keepalive = time.monotonic()
+        try:
+            yield "retry: 3000\n\n"
+            while True:
+                close_old_connections()
+                yield from poll()
+                now = time.monotonic()
+                if not has_slot or now - started >= STREAM_MAX_SECONDS:
+                    return
+                if now - last_keepalive >= STREAM_KEEPALIVE_SECONDS:
+                    last_keepalive = now
+                    yield ": keep-alive\n\n"
+                time.sleep(STREAM_POLL_INTERVAL_SECONDS)
+        finally:
+            if has_slot:
+                _stream_slots.release()
+            close_old_connections()
+
+    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
+    response['Cache-Control'] = 'no-cache'
+    response['X-Accel-Buffering'] = 'no'
+    return response
+
+
+def _upload_error(image, file):
+    """Return a message if an attachment must be refused, else None."""
+    limit = getattr(settings, 'CHAT_MAX_UPLOAD_BYTES', 10 * 1024 * 1024)
+    for upload in (image, file):
+        if upload and upload.size > limit:
+            return f"Attachments can be up to {limit // (1024 * 1024)} MB."
+    if file and file.name.rsplit('.', 1)[-1].lower() in BLOCKED_UPLOAD_EXTENSIONS:
+        return "This file type can't be sent in chat."
+    if image:
+        try:
+            fmt = Image.open(image).format
+        except (UnidentifiedImageError, OSError, ValueError):
+            fmt = None
+        image.seek(0)
+        if fmt not in {'PNG', 'JPEG', 'GIF', 'WEBP', 'BMP'}:
+            return "That image can't be read. Use PNG, JPG, GIF or WebP."
+    return None
 
 
 def _presence_cache_key(user_id):
@@ -145,15 +210,17 @@ def _build_seen_status(thread, user):
 
 
 def _build_reaction_updates(thread, user, limit=20):
-    reaction_updates = []
-    for msg in thread.messages.order_by('-created_at', '-pk')[:limit]:
-        reactions = list(
-            msg.reactions.values('emoji')
-            .annotate(count=Count('id'), reacted=Count('id', filter=Q(user=user)))
-        )
-        if reactions:
-            reaction_updates.append({'id': msg.id, 'reactions': reactions})
-    return reaction_updates
+    ids = list(thread.messages.order_by('-created_at', '-pk').values_list('id', flat=True)[:limit])
+    grouped = {}
+    rows = (
+        MessageReaction.objects.filter(message_id__in=ids)
+        .values('message_id', 'emoji')
+        .annotate(count=Count('id'), reacted=Count('id', filter=Q(user=user)))
+        .order_by('emoji')
+    )
+    for row in rows:
+        grouped.setdefault(row.pop('message_id'), []).append(row)
+    return [{'id': pk, 'reactions': grouped[pk]} for pk in ids if pk in grouped]
 
 
 def _build_thread_status(thread, user):
@@ -223,6 +290,8 @@ def chat_thread(request, thread_id):
     
     thread = get_object_or_404(ChatThread, id=thread_id, participants=request.user)
     other_user = thread.get_other_participant(request.user)
+    if other_user is None:  # the other person deleted their account
+        return redirect('chat:inbox')
     _mark_user_presence(request.user, thread.id)
 
     first_unread = thread.messages.filter(is_read=False).exclude(sender=request.user).order_by('created_at').first()
@@ -303,6 +372,8 @@ def thread_data_api(request, thread_id):
     """Returns all data needed to render a thread via AJAX."""
     thread = get_object_or_404(ChatThread, id=thread_id, participants=request.user)
     other_user = thread.get_other_participant(request.user)
+    if other_user is None:  # the other person deleted their account
+        return JsonResponse({'error': 'This account no longer exists.'}, status=404)
     _mark_user_presence(request.user, thread.id)
 
     # Mark as read
@@ -370,6 +441,10 @@ def send_message(request, thread_id):
     if not content and not image and not file:
         return JsonResponse({'error': 'Message cannot be empty'}, status=400)
 
+    upload_error = _upload_error(image, file)
+    if upload_error:
+        return JsonResponse({'error': upload_error}, status=400)
+
     msg_type_from_post = request.POST.get('message_type')
     valid_custom_types = [
         'share_coding_problem', 'share_aptitude_question',
@@ -388,7 +463,7 @@ def send_message(request, thread_id):
         msg_type = msg_type_from_post
 
     parent = None
-    if parent_id:
+    if parent_id and str(parent_id).isdigit():
         parent = Message.objects.filter(id=parent_id, thread=thread).first()
 
     message = Message.objects.create(
@@ -604,62 +679,37 @@ def thread_stream(request, thread_id):
     except (TypeError, ValueError):
         last_id = 0
 
-    def event_stream():
-        current_last_id = last_id
-        last_status = None
-        last_keepalive = time.monotonic()
+    state = {'last_id': last_id, 'status': None}
+    user = request.user
 
-        while True:
-            close_old_connections()
-            _mark_user_presence(request.user, thread.id)
+    def poll():
+        _mark_user_presence(user, thread.id)
+        new_messages = list(
+            thread.messages
+            .filter(id__gt=state['last_id'])
+            .exclude(deleted_by=user)
+            .select_related('sender', 'sender__profile', 'parent_message', 'parent_message__sender')
+            .order_by('id')
+        )
+        if new_messages:
+            unread_ids = [m.id for m in new_messages if m.sender_id != user.id and not m.is_read]
+            if unread_ids:
+                now = timezone.now()
+                Message.objects.filter(id__in=unread_ids).update(is_read=True, read_at=now)
+                for message in new_messages:
+                    if message.id in unread_ids:
+                        message.is_read = True
+                        message.read_at = now
+            payload = [_serialize_message(message, user) for message in new_messages]
+            state['last_id'] = new_messages[-1].id
+            yield f"event: messages\ndata: {json.dumps(payload)}\n\n"
 
-            new_messages = list(
-                thread.messages
-                .filter(id__gt=current_last_id)
-                .exclude(deleted_by=request.user)
-                .select_related('sender', 'sender__profile', 'parent_message', 'parent_message__sender')
-                .prefetch_related('reactions')
-                .order_by('created_at', 'id')
-            )
+        status = json.dumps(_build_thread_status(thread, user), sort_keys=True)
+        if status != state['status']:
+            state['status'] = status
+            yield f"event: status\ndata: {status}\n\n"
 
-            if new_messages:
-                unread_incoming_ids = [
-                    message.id
-                    for message in new_messages
-                    if message.sender_id != request.user.id and not message.is_read
-                ]
-                if unread_incoming_ids:
-                    now = timezone.now()
-                    Message.objects.filter(id__in=unread_incoming_ids).update(
-                        is_read=True,
-                        read_at=now,
-                    )
-                    for message in new_messages:
-                        if message.id in unread_incoming_ids:
-                            message.is_read = True
-                            message.read_at = now
-
-                payload = [_serialize_message(message, request.user) for message in new_messages]
-                current_last_id = new_messages[-1].id
-                yield f"event: messages\ndata: {json.dumps(payload)}\n\n"
-
-            status_payload = _build_thread_status(thread, request.user)
-            serialized_status = json.dumps(status_payload, sort_keys=True)
-            if serialized_status != last_status:
-                last_status = serialized_status
-                yield f"event: status\ndata: {serialized_status}\n\n"
-
-            current_time = time.monotonic()
-            if current_time - last_keepalive >= STREAM_KEEPALIVE_SECONDS:
-                last_keepalive = current_time
-                yield ": keep-alive\n\n"
-
-            time.sleep(STREAM_POLL_INTERVAL_SECONDS)
-
-    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
-    response['Cache-Control'] = 'no-cache'
-    response['X-Accel-Buffering'] = 'no'
-    return response
+    return _stream_response(poll)
 
 
 @login_required
@@ -670,10 +720,11 @@ def toggle_reaction(request, message_id):
         
     message = get_object_or_404(Message, id=message_id, thread__participants=request.user)
     _mark_user_presence(request.user, message.thread_id)
-    emoji = request.POST.get('emoji')
-    
-    if not emoji:
-        return JsonResponse({'error': 'Emoji required'}, status=400)
+    emoji = (request.POST.get('emoji') or '').strip()
+
+    # Emoji only: no letters, digits or markup, and it must fit the column
+    if not emoji or len(emoji) > 20 or any(ch.isascii() for ch in emoji):
+        return JsonResponse({'error': 'Pick an emoji'}, status=400)
         
     reaction, created = MessageReaction.objects.get_or_create(
         message=message,
@@ -727,6 +778,9 @@ def edit_message(request, message_id):
         
     message = get_object_or_404(Message, id=message_id, sender=request.user)
     
+    if message.is_deleted_for_everyone:
+        return JsonResponse({'error': 'This message was deleted'}, status=400)
+
     if message.message_type != 'text':
         return JsonResponse({'error': 'Can only edit text messages'}, status=400)
         
@@ -807,87 +861,46 @@ def global_notifications_stream(request):
     Stream notifications for ALL threads the user is a participant in.
     Used for desktop notifications and real-time unread count updates across the app.
     """
-    def event_stream():
-        # Get the latest message ID globally to start from
-        try:
-            last_id = int(request.GET.get('last_id', 0))
-        except (TypeError, ValueError):
-            last_id = 0
+    try:
+        last_id = int(request.GET.get('last_id', 0))
+    except (TypeError, ValueError):
+        last_id = 0
+    if last_id == 0:
+        # First connection: start from now instead of replaying history
+        last_id = Message.objects.aggregate(latest=Max('id'))['latest'] or 0
 
-        # If no last_id provided, start from the current message count to avoid historical floods
-        if last_id == 0:
-            latest_msg = Message.objects.order_by('-id').first()
-            last_id = latest_msg.id if latest_msg else 0
+    user = request.user
+    state = {'last_id': last_id, 'unread': None, 'checked': 0.0}
 
-        last_unread_total = -1
-        last_unread_total_check = 0
-        last_keepalive = time.monotonic()
+    def poll():
+        visible = (
+            Message.objects.filter(thread__participants=user)
+            .exclude(sender=user)
+            .exclude(deleted_by=user)
+            .exclude(is_deleted_for_everyone=True)
+        )
+        for msg in visible.filter(id__gt=state['last_id']).select_related('sender').order_by('id'):
+            state['last_id'] = msg.id
+            payload = {
+                'type': 'new_message',
+                'message_id': msg.id,
+                'thread_id': msg.thread_id,
+                'sender_name': msg.sender.get_full_name() or msg.sender.username,
+                'content_snippet': (msg.content or msg.get_message_type_display())[:100],
+                'timestamp': _iso_local(msg.created_at),
+            }
+            yield f"event: notification\ndata: {json.dumps(payload)}\n\n"
 
-        while True:
-            close_old_connections()
-            user_threads = ChatThread.objects.filter(participants=request.user)
-            
-            # 1. Check for New Messages in any thread
-            new_messages = list(
-                Message.objects.filter(
-                    thread__in=user_threads,
-                    id__gt=last_id
-                )
-                .exclude(sender=request.user)
-                .exclude(deleted_by=request.user)
-                .exclude(is_deleted_for_everyone=True)
-                .select_related('sender', 'thread')
-                .order_by('id')
-            )
+        now = time.monotonic()
+        if state['unread'] is None or now - state['checked'] >= 10:
+            state['checked'] = now
+            threads = {
+                row['thread_id']: row['n']
+                for row in visible.filter(is_read=False).values('thread_id').annotate(n=Count('id', distinct=True))
+            }
+            if threads != state['unread']:
+                state['unread'] = threads
+                data = {'total': sum(threads.values()), 'threads': threads}
+                yield f"event: unread_update\ndata: {json.dumps(data)}\n\n"
 
-            if new_messages:
-                for msg in new_messages:
-                    payload = {
-                        'type': 'new_message',
-                        'message_id': msg.id,
-                        'thread_id': msg.thread_id,
-                        'sender_name': msg.sender.get_full_name() or msg.sender.username,
-                        'content_snippet': (msg.content or msg.get_message_type_display())[:100],
-                        'timestamp': _iso_local(msg.created_at)
-                    }
-                    yield f"event: notification\ndata: {json.dumps(payload)}\n\n"
-                last_id = new_messages[-1].id
-
-            # 2. Periodically sync unread counts (Less frequent than message checks)
-            current_time = time.monotonic()
-            if current_time - last_unread_total_check >= 10: # Only check every 10s or if new msg
-                last_unread_total_check = current_time
-                current_unread_total = (
-                    Message.objects
-                    .filter(thread__participants=request.user, is_read=False)
-                    .exclude(sender=request.user)
-                    .exclude(deleted_by=request.user)
-                    .exclude(is_deleted_for_everyone=True)
-                    .count()
-                )
-
-                if current_unread_total != last_unread_total:
-                    last_unread_total = current_unread_total
-                    thread_unread_map = {
-                        t.id: t.unread_count 
-                        for t in user_threads.annotate(
-                            unread_count=Count(
-                                'messages',
-                                filter=Q(messages__is_read=False) & ~Q(messages__sender=request.user) & ~Q(messages__is_deleted_for_everyone=True) & ~Q(messages__deleted_by=request.user)
-                            )
-                        ).filter(unread_count__gt=0)
-                    }
-                    yield f"event: unread_update\ndata: {json.dumps({'total': current_unread_total, 'threads': thread_unread_map})}\n\n"
-
-            # 3. Keep-alive
-            current_time = time.monotonic()
-            if current_time - last_keepalive >= STREAM_KEEPALIVE_SECONDS:
-                last_keepalive = current_time
-                yield ": keep-alive\n\n"
-
-            time.sleep(STREAM_POLL_INTERVAL_SECONDS)
-
-    response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
-    response['Cache-Control'] = 'no-cache'
-    response['X-Accel-Buffering'] = 'no'
-    return response
+    return _stream_response(poll)

@@ -40,6 +40,12 @@ class SignupForm(UserCreationForm):
             'placeholder': 'Confirm your password'
         })
     
+    def clean_username(self):
+        username = super().clean_username() if hasattr(super(), 'clean_username') else self.cleaned_data.get('username')
+        if username and User.objects.filter(username__iexact=username).exists():
+            raise ValidationError("A user with that username already exists.")
+        return username
+
     def clean_email(self):
         email = self.cleaned_data.get('email')
         email = (email or '').strip()
@@ -266,7 +272,7 @@ class EmailChangeForm(forms.Form):
         new_email = self.cleaned_data.get('new_email')
         if new_email == self.user.email:
             raise ValidationError("This is your current email address.")
-        if User.objects.filter(email=new_email).exists():
+        if User.objects.filter(email__iexact=new_email).exists():
             raise ValidationError("An account with this email already exists.")
         return new_email
     

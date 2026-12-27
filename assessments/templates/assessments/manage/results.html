@@ -42,7 +42,7 @@
                             </td>
                             <td class="px-8 py-5">
                                 <span class="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border
-                                    {% if attempt.status == 'SUBMITTED' %}bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/20
+                                    {% if attempt.status == 'SUBMITTED' or attempt.status == 'AUTO_SUBMITTED' %}bg-emerald-100 text-emerald-700 border-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/20
                                     {% elif attempt.status == 'IN_PROGRESS' %}bg-primary/10 text-primary border-primary/20
                                     {% elif attempt.status == 'PENDING' %}bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-500/10 dark:text-slate-500 dark:border-slate-500/20
                                     {% else %}bg-amber-100 text-amber-700 border-amber-200 dark:bg-amber-500/10 dark:text-amber-500 dark:border-amber-500/20{% endif %}">
@@ -51,9 +51,19 @@
                             </td>
                             <td class="px-8 py-5">
                                 <div class="flex items-center gap-2">
-                                    <span class="text-lg font-black text-slate-900 dark:text-slate-100 italic tracking-tight">{{ attempt.total_score }}</span>
-                                    <span class="text-[10px] font-black text-slate-400 dark:text-slate-600 tracking-widest uppercase">PTS</span>
+                                    <span class="text-lg font-black text-slate-900 dark:text-slate-100 italic tracking-tight">{{ attempt.total_score|floatformat:"-1" }}</span>
+                                    <span class="text-[10px] font-black text-slate-400 dark:text-slate-600 tracking-widest uppercase">{% if attempt.max_score %}/ {{ attempt.max_score|floatformat:"-1" }} {% endif %}PTS</span>
                                 </div>
+                                {% if attempt.is_finished %}
+                                <p class="mt-1 text-[11px] text-slate-500 dark:text-slate-400">Aptitude {{ attempt.aptitude_score|floatformat:"-1" }} · Coding {{ attempt.coding_score|floatformat:"-1" }}</p>
+                                {% if attempt.needs_manual_review %}
+                                <form method="post" class="mt-1">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="attempt_id" value="{{ attempt.id }}">
+                                    <button type="submit" class="text-[11px] font-bold text-amber-600 dark:text-amber-400 underline">Some code wasn't graded. Try again</button>
+                                </form>
+                                {% endif %}
+                                {% endif %}
                             </td>
                             <td class="px-8 py-5 text-center">
                                 <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg {% if attempt.tab_switch_count > 3 %}bg-rose-100 text-rose-700 border border-rose-200 dark:bg-rose-500/10 dark:text-rose-400 dark:border-rose-500/20 shadow-lg shadow-rose-500/5{% else %}text-slate-400 dark:text-slate-500{% endif %}">

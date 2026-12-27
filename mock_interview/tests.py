@@ -1,10 +1,17 @@
+import json
+import re
+from datetime import timedelta
 from types import SimpleNamespace
+from unittest import mock
 
 from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
+from django.urls import reverse
+from django.utils import timezone
 
 from . import views
-from .models import MockInterviewSession
+from .models import InterviewTurn, MockInterviewSession
 
 
 class MockInterviewHelpersTests(TestCase):
@@ -173,3 +180,72 @@ class MockInterviewModelDefaultsTests(TestCase):
         self.assertEqual(session.performance_band, "standard")
         self.assertEqual(session.current_band, "standard")
         self.assertEqual(session.feedback_status, "pending")
+
+
+class InterviewPageTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user("stu", "s@x.test", "pw")
+        self.client.force_login(self.user)
+        self.session = MockInterviewSession.objects.create(user=self.user, job_role="Dev", key_skills="python", status="STARTED")
+
+    def turn(self, number, question="Why?", answer=None):
+        return InterviewTurn.objects.create(session=self.session, turn_number=number, ai_question=question, user_answer=answer)
+
+    def post(self, name, body):
+        return self.client.post(reverse(f"mock_interview:{name}", args=[self.session.pk]), json.dumps(body), content_type="application/json")
+
+    def test_quotes_and_tags_in_a_question_survive_a_reload(self):
+        question = "Don't use \"C:\\new\" </script><script>alert(1)</script>\nOK?"
+        self.turn(1, question)
+        page = self.client.get(reverse("mock_interview:main_interview", args=[self.session.pk])).content.decode()
+        self.assertNotIn("<script>alert(1)", page)
+        embedded = re.search(r'<script id="chat-history" type="application/json">(.*?)</script>', page, re.S).group(1)
+        self.assertEqual(json.loads(embedded)[0]["parts"][0]["text"], question)
+
+    def test_ending_early_is_not_recorded_as_an_answer(self):
+        self.turn(1)
+        response = self.post("ai_interaction_api", {"request_type": "finish", "user_response": "Wrap up the interview."})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("at least", response.json()["error"])
+        self.assertFalse(self.session.turns.get().user_answer)
+
+    @mock.patch.object(views.AI, "openai_key", "")
+    def test_no_speech_service_never_invents_an_answer(self):
+        response = self.client.post(
+            reverse("mock_interview:voice_interaction_api", args=[self.session.pk]), {"audio": SimpleUploadedFile("a.webm", b"x")})
+        self.assertEqual(response.status_code, 503)
+        self.assertNotIn("transcript", response.json())
+
+    def test_report_downloads_as_a_real_pdf(self):
+        self.turn(1, "What’s <b>REST</b> & why? ₹ 😀", "It's an <i>API</i> style")
+        MockInterviewSession.objects.update(status="COMPLETED", overall_feedback=json.dumps({"overall_score": 81}))
+        response = self.client.get(reverse("mock_interview:download_pdf", args=[self.session.pk]))
+        self.assertEqual(response["Content-Type"], "application/pdf")
+        self.assertTrue(response.content.startswith(b"%PDF"))
+
+    def test_tutor_notes_sit_beside_the_ai_feedback(self):
+        self.turn(1, answer="a")
+        MockInterviewSession.objects.update(status="COMPLETED", overall_feedback=json.dumps({"overall_score": 81}), score=81)
+        staff = User.objects.create_user("t", "t@x.test", "pw", is_staff=True)
+        self.client.force_login(staff)
+        self.client.post(reverse("tutor:mock_interview_review_detail", args=[self.session.pk]), {"tutor_feedback": "Speak slower", "status": "REVIEWED"})
+        self.client.force_login(self.user)
+        page = self.client.get(reverse("mock_interview:review_interview", args=[self.session.pk]))
+        self.assertContains(page, "Speak slower")
+        self.assertEqual(page.context["ai_feedback"]["overall_score"], 81)
+
+    def test_feedback_stuck_in_processing_recovers(self):
+        self.turn(1, answer="a")
+        MockInterviewSession.objects.update(
+            status="FEEDBACK_PROCESSING", feedback_status="processing", updated_at=timezone.now() - timedelta(minutes=10))
+        with mock.patch.object(views, "_generate_feedback", return_value=views._default_feedback(self.session)):
+            self.client.get(reverse("mock_interview:review_interview", args=[self.session.pk]))
+        self.session.refresh_from_db()
+        self.assertEqual((self.session.status, self.session.feedback_status), ("COMPLETED", "ready"))
+
+    def test_deleting_needs_a_post_and_bad_json_is_handled(self):
+        self.assertEqual(self.client.get(reverse("mock_interview:delete_session", args=[self.session.pk])).status_code, 405)
+        with mock.patch.object(views.AI, "text", side_effect=RuntimeError):
+            response = self.client.post(
+                reverse("mock_interview:practice_question_api", args=[self.session.pk]), "not json", content_type="application/json")
+        self.assertEqual(len(response.json()["questions"]), 4)

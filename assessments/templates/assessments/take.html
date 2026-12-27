@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% load static %}
 {% block title %}Taking Assessment | Elevo{% endblock %}
 
 {% block extra_css %}
@@ -33,20 +34,22 @@
 {% endblock %}
 
 {% block content %}
+{% if assessment.enable_proctoring %}
 <!-- Fullscreen Modal -->
 <div id="fullscreen-warning" class="fixed inset-0 z-[200] bg-white dark:bg-slate-950/90 backdrop-blur-xl proctor-alert flex flex-col items-center justify-center p-6 text-center">
     <div class="w-24 h-24 rounded-[2.5rem] bg-rose-500/10 border border-rose-500/20 flex items-center justify-center mb-8 shadow-2xl shadow-rose-500/10">
         <i class="ri-fullscreen-exit-line text-4xl text-rose-500 animate-pulse"></i>
     </div>
     <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-rose-500/10 border border-rose-500/20 text-rose-500 text-[10px] font-black uppercase tracking-[0.2em] mb-4">
-        Security Breach Detected
+        Fullscreen required
     </div>
-    <h1 class="text-3xl font-black text-slate-900 dark:text-slate-100 uppercase italic mb-4">Proctoring Protocol Active</h1>
-    <p class="text-slate-500 dark:text-slate-400 max-w-md mb-10 font-medium leading-relaxed">This assessment is monitored. You must be in <span class="text-rose-500 font-black italic">FULLSCREEN MODE</span> to continue. Any attempt to switch tabs or exit will be logged for review.</p>
+    <h1 class="text-3xl font-black text-slate-900 dark:text-slate-100 uppercase italic mb-4">This test is monitored</h1>
+    <p class="text-slate-500 dark:text-slate-400 max-w-md mb-10 font-medium leading-relaxed">Stay in <span class="text-rose-500 font-black italic">fullscreen</span> while you take it. Switching tabs, copying or leaving fullscreen is recorded, and your webcam takes a photo every 45 seconds. Your timer is already running.</p>
     <button onclick="enterFullScreen()" class="px-10 py-5 rounded-[2rem] bg-primary text-surface font-black text-xs uppercase tracking-[0.2em] hover:scale-105 active:scale-95 transition-all shadow-2xl shadow-primary/30">
-        Re-establish Connection
+        Enter fullscreen
     </button>
 </div>
+{% endif %}
 
 <section x-data="{ sidebarOpen: false }" class="min-h-screen bg-slate-50 dark:bg-slate-950 flex flex-col relative transition-colors duration-500">
     <!-- Test Header -->
@@ -55,7 +58,7 @@
             <button @click="sidebarOpen = true" class="lg:hidden w-10 h-10 rounded-xl bg-slate-100 dark:bg-white/5 flex items-center justify-center text-slate-600 dark:text-slate-300">
                 <span class="material-symbols-outlined">menu_open</span>
             </button>
-            <div class="h-8 w-8 lg:h-10 lg:w-10 rounded-lg lg:rounded-xl bg-gradient-to-br from-primary to-indigo-600 flex items-center justify-center text-surface font-black text-xs lg:text-base shadow-lg shadow-primary/20 italic">E</div>
+            <img src="{% static 'core/images/elevo-icon.svg' %}" alt="Elevo" class="h-8 w-8 lg:h-10 lg:w-10">
             <div class="min-w-0">
                 <h2 class="text-[11px] lg:text-sm font-black text-slate-900 dark:text-slate-100 uppercase tracking-tight truncate max-w-[120px] lg:max-w-none italic">{{ assessment.title }}</h2>
                 <p class="hidden lg:block text-[8px] text-slate-400 dark:text-slate-500 font-black uppercase tracking-[0.2em]">{{ assessment.organization.name }} | PROCTORED SESSION</p>
@@ -140,7 +143,7 @@
                             <div class="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-primary/50 to-transparent"></div>
                             <div class="flex items-center gap-3 mb-6">
                                 <span class="px-3 py-1 rounded-full bg-primary/10 text-primary text-[10px] font-black uppercase tracking-widest border border-primary/20">Aptitude Module</span>
-                                <span class="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest">Question {{ forloop.counter }} of {{ aptitude_problems.count }}</span>
+                                <span class="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest">Question {{ forloop.counter }} of {{ aptitude_problems|length }}</span>
                             </div>
                             <h3 class="text-lg lg:text-2xl font-black text-slate-900 dark:text-slate-100 leading-relaxed italic uppercase tracking-tight">{{ ap.question_text|linebreaksbr }}</h3>
                         </div>
@@ -148,8 +151,8 @@
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-3 lg:gap-4">
                             {% for option_val, option_text in ap.get_options %}
                             <label class="group cursor-pointer">
-                                <input type="radio" name="ap_{{ ap.id }}" value="{{ option_val }}" class="peer sr-only">
-                                <div class="p-4 lg:p-6 rounded-2xl lg:rounded-3xl border border-slate-200 dark:border-white/5 bg-white dark:bg-white/5 text-slate-600 dark:text-slate-300 transition-all peer-checked:bg-primary/10 peer-checked:border-primary/50 peer-checked:text-primary dark:peer-checked:text-white group-hover:bg-slate-50 dark:group-hover:bg-white/10 shadow-sm dark:shadow-none">
+                                <input type="radio" name="ap_{{ ap.id }}" value="{{ option_val }}"{% if ap.saved_answer == option_val %} checked{% endif %} class="peer sr-only">
+                                <div class="p-4 lg:p-6 rounded-2xl lg:rounded-3xl border border-slate-200 dark:border-white/5 bg-white dark:bg-white/5 text-slate-600 dark:text-slate-300 transition-all peer-checked:bg-primary/20 peer-checked:border-primary peer-checked:ring-1 peer-checked:ring-primary peer-focus-visible:ring-2 peer-checked:text-primary dark:peer-checked:text-white group-hover:bg-slate-50 dark:group-hover:bg-white/10 shadow-sm dark:shadow-none">
                                     <div class="flex items-center gap-3 lg:gap-4">
                                         <span class="w-7 h-7 lg:w-8 lg:h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-[10px] lg:text-xs font-black text-primary group-hover:scale-110 transition-transform">{{ option_val }}</span>
                                         <span class="text-sm font-medium">{{ option_text }}</span>
@@ -182,7 +185,7 @@
                              <div class="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-transparent via-secondary/50 to-transparent"></div>
                              <div class="flex items-center gap-3 mb-6">
                                 <span class="px-3 py-1 rounded-full bg-secondary/10 text-secondary text-[10px] font-black uppercase tracking-widest border border-secondary/20">Coding Logic</span>
-                                <span class="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest">Task {{ forloop.counter }} of {{ coding_problems.count }}</span>
+                                <span class="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest">Task {{ forloop.counter }} of {{ coding_problems|length }}</span>
                              </div>
                              <h3 class="text-xl lg:text-3xl font-black text-slate-900 dark:text-slate-100 uppercase italic mb-6 tracking-tight">{{ cp.title }}</h3>
                              <div class="prose dark:prose-invert max-w-none text-slate-600 dark:text-slate-300 text-xs lg:text-sm leading-relaxed font-medium">
@@ -194,17 +197,18 @@
                         <div class="rounded-2xl lg:rounded-3xl border border-slate-200 dark:border-white/10 bg-slate-950 overflow-hidden shadow-2xl">
                             <div class="px-4 lg:px-6 py-3 border-b border-white/5 bg-white/5 flex items-center gap-4">
                                 <span class="material-symbols-outlined text-secondary">terminal</span>
-                                <span class="text-[10px] font-black text-slate-500 uppercase tracking-widest">Compiler Matrix</span>
+                                <span class="text-[10px] font-black text-slate-500 uppercase tracking-widest">Python 3</span>
                             </div>
                             <textarea name="cp_{{ cp.id }}" rows="12" 
-                                      class="w-full bg-slate-950 p-4 lg:p-8 text-emerald-400 font-mono text-xs lg:text-sm focus:outline-none placeholder:text-slate-800"
-                                      placeholder="// Initialize solution logic..."></textarea>
+                                      class="w-full bg-slate-950 p-4 lg:p-8 text-emerald-400 font-mono text-xs lg:text-sm focus:outline-none placeholder:text-slate-600"
+                                      spellcheck="false" autocapitalize="off" autocomplete="off"
+                                      placeholder="# Write your Python 3 solution here">{{ cp.saved_code }}</textarea>
                         </div>
 
                         <!-- Navigation Controls -->
                         <div class="flex items-center justify-between pt-6 border-t border-slate-200 dark:border-white/5 mt-8 pb-10 lg:pb-0">
                             <button type="button" 
-                                    onclick="{% if forloop.first and aptitude_problems %}showQuestion('ap', {{ aptitude_problems.count }}){% elif not forloop.first %}showQuestion('cp', {{ forloop.counter|add:'-1' }}){% endif %}"
+                                    onclick="{% if forloop.first and aptitude_problems %}showQuestion('ap', {{ aptitude_problems|length }}){% elif not forloop.first %}showQuestion('cp', {{ forloop.counter|add:'-1' }}){% endif %}"
                                     {% if forloop.first and not aptitude_problems %}disabled class="opacity-30 cursor-not-allowed"{% endif %}
                                     class="flex items-center gap-2 px-6 py-3 rounded-xl bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10 text-slate-500 dark:text-slate-400 font-bold text-xs uppercase tracking-widest hover:bg-slate-50 dark:hover:bg-white/10 transition-all">
                                 <i class="ri-arrow-left-line"></i> Prev
@@ -223,24 +227,56 @@
 </section>
 
 <script>
-    // Timer Logic
-    const duration = {{ assessment.duration_minutes }} * 60;
-    let timeLeft = duration;
-    
+    // The server owns the clock: this only counts down to its deadline, so a refresh
+    // can't restart it and a sleeping laptop can't pause it.
+    const form = document.getElementById('assessmentForm');
+    let snapshotInterval = null;
+    let deadline = Date.now() + {{ remaining_seconds }} * 1000;
+    let submitting = false;
+
     function updateTimer() {
-        const h = Math.floor(timeLeft / 3600);
-        const m = Math.floor((timeLeft % 3600) / 60);
-        const s = timeLeft % 60;
-        document.getElementById('timer').textContent = 
-            `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-        
-        if (timeLeft <= 0) {
-            document.getElementById('assessmentForm').submit();
-        } else {
-            timeLeft--;
+        const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
+        const part = n => String(n).padStart(2, '0');
+        document.getElementById('timer').textContent =
+            `${part(Math.floor(left / 3600))}:${part(Math.floor(left % 3600 / 60))}:${part(left % 60)}`;
+        if (left <= 0) submitNow();
+    }
+
+    function submitNow() {
+        if (submitting) return;
+        submitting = true;
+        if (snapshotInterval) clearInterval(snapshotInterval);
+        form.submit();
+    }
+
+    // Autosave shortly after each change, and every 30 seconds as a fallback
+    let saveTimer = null, dirty = false;
+    async function saveAnswers() {
+        if (!dirty || submitting) return;
+        dirty = false;
+        try {
+            const res = await fetch("{% url 'assessments:save_answers' attempt.id %}", { method: 'POST', body: new FormData(form) });
+            if (res.ok) deadline = Date.now() + (await res.json()).remaining_seconds * 1000;
+            else if (res.status === 409) submitNow();
+            else dirty = true;
+        } catch (e) {
+            dirty = true; // offline: try again on the next tick
         }
     }
-    setInterval(updateTimer, 1000);
+    form.addEventListener('input', () => {
+        dirty = true;
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(saveAnswers, 2000);
+    });
+    setInterval(saveAnswers, 30000);
+
+    // Tab indents code instead of leaving the editor
+    form.querySelectorAll('textarea').forEach(area => area.addEventListener('keydown', (e) => {
+        if (e.key !== 'Tab' || e.shiftKey) return;
+        e.preventDefault();
+        area.setRangeText('    ', area.selectionStart, area.selectionEnd, 'end');
+        area.dispatchEvent(new Event('input', { bubbles: true }));
+    }));
 
     // Tab Navigation
     function showQuestion(type, id) {
@@ -267,12 +303,13 @@
     {% endif %}
 
     // Proctoring & Fullscreen Engine
+    const proctored = {{ assessment.enable_proctoring|yesno:"true,false" }};
     const proctoringUrl = "{% url 'assessments:log_proctoring' attempt.id %}";
     let videoElement = null;
     let captureCanvas = null;
-    let snapshotInterval = null;
 
     function logProctoringEvent(eventType, details, snapshotBase64 = null) {
+        if (!proctored || submitting) return;
         const payload = { event_type: eventType, details: details };
         if (snapshotBase64) payload.snapshot = snapshotBase64;
 
@@ -287,6 +324,7 @@
     }
 
     async function initWebcam() {
+        if (snapshotInterval || videoElement) return; // already running
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ video: true });
             videoElement = document.createElement('video');
@@ -311,26 +349,28 @@
 
     function enterFullScreen() {
         const elem = document.documentElement;
-        if (elem.requestFullscreen) elem.requestFullscreen();
-        else if (elem.webkitRequestFullscreen) elem.webkitRequestFullscreen();
+        const request = elem.requestFullscreen || elem.webkitRequestFullscreen;
+        // iPhones have no fullscreen API: let the student in rather than lock them out
+        if (!request) document.body.classList.add('fullscreen-active');
+        else Promise.resolve(request.call(elem)).catch(() => document.body.classList.add('fullscreen-active'));
         initWebcam();
     }
 
-    document.addEventListener('fullscreenchange', () => {
-        if (!document.fullscreenElement) {
+    ['fullscreenchange', 'webkitfullscreenchange'].forEach(name => document.addEventListener(name, () => {
+        if (!(document.fullscreenElement || document.webkitFullscreenElement)) {
             document.body.classList.remove('fullscreen-active');
             logProctoringEvent('EXIT_FULL_SCREEN', 'User manually exited full screen mode.');
         } else {
             document.body.classList.add('fullscreen-active');
         }
-    });
+    }));
 
     window.addEventListener('blur', () => {
         logProctoringEvent('BLUR', 'Window lost focus or user switched tabs.');
         // We avoid alert() here as it can cause recursive issues with fullscreen, using a silent log first
     });
 
-    ['copy', 'paste', 'cut', 'contextmenu'].forEach(evt => {
+    if (proctored) ['copy', 'paste', 'cut', 'contextmenu'].forEach(evt => {
         document.addEventListener(evt, (e) => {
             e.preventDefault();
             logProctoringEvent('COPY_PASTE', `Attempted ${evt} operation.`);
@@ -338,10 +378,10 @@
     });
 
     function confirmSubmit() {
-        if (confirm("Are you sure you want to submit your assessment? This action cannot be undone.")) {
-            if (snapshotInterval) clearInterval(snapshotInterval);
-            document.getElementById('assessmentForm').submit();
-        }
+        if (confirm("Submit your assessment? You can't change your answers afterwards.")) submitNow();
     }
+
+    updateTimer();
+    setInterval(updateTimer, 1000);
 </script>
 {% endblock %}

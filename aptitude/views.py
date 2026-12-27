@@ -37,6 +37,8 @@ def _ordered_quiz_problems(question_ids):
 
 @transaction.atomic
 def _finalize_attempt(attempt, answers, force_expired=False):
+    # Lock the row: a double click or the timer firing mid-submit must not grade twice
+    attempt = AptitudeQuizAttempt.objects.select_for_update().get(pk=attempt.pk)
     if attempt.status != "in_progress":
         return attempt
 
@@ -150,11 +152,20 @@ def start_quiz(request):
     """
     Initializes a new aptitude quiz attempt.
     """
-    # --- Subscription Limit Check ---
-    today = timezone.now().date()
+    if request.method == "POST":
+        # Resuming an unfinished quiz never counts against the daily limit
+        existing_attempt = (
+            AptitudeQuizAttempt.objects.filter(user=request.user, status="in_progress")
+            .order_by("-started_at")
+            .first()
+        )
+        if existing_attempt:
+            return redirect("aptitude:quiz_session", attempt_id=existing_attempt.id)
+
+    # --- Subscription Limit Check ("today" in the site's time zone, not UTC) ---
     attempts_today = AptitudeQuizAttempt.objects.filter(
         user=request.user,
-        started_at__date=today
+        started_at__date=timezone.localdate(),
     ).count()
 
     # Determine limit (from org plan or default free tier)
@@ -176,14 +187,6 @@ def start_quiz(request):
 
     if request.method != "POST":
         return redirect("aptitude:dashboard")
-
-    existing_attempt = (
-        AptitudeQuizAttempt.objects.filter(user=request.user, status="in_progress")
-        .order_by("-started_at")
-        .first()
-    )
-    if existing_attempt:
-        return redirect("aptitude:quiz_session", attempt_id=existing_attempt.id)
 
     all_ids = list(AptitudeProblem.objects.values_list("id", flat=True))
     if not all_ids:

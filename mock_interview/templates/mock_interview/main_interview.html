@@ -50,7 +50,7 @@
       <div id="ai-pulse" class="absolute inset-0 bg-cyan-500/20 rounded-full blur-2xl transition-all duration-1000 scale-90 opacity-0"></div>
       <div class="w-32 h-32 md:w-40 md:h-40 rounded-full border-2 border-cyan-500/30 bg-white dark:bg-slate-900 flex items-center justify-center relative z-20 overflow-hidden shadow-xl dark:shadow-[0_0_50px_rgba(34,211,238,0.15)]">
         <div class="absolute inset-0 bg-gradient-to-t from-cyan-500/10 dark:from-cyan-950/40 to-transparent"></div>
-        <span class="text-4xl md:text-5xl font-bold text-cyan-600 dark:text-cyan-400 z-10">E</span>
+        <img src="{% static 'core/images/elevo-mark.svg' %}" alt="Elevo" class="z-10 h-16 w-16 md:h-20 md:w-20">
         <!-- Speaking Waves -->
         <div id="speaking-waves" class="absolute bottom-4 flex gap-1 items-end h-6 opacity-0 transition-opacity duration-300">
           <div class="w-1 bg-cyan-600 dark:bg-cyan-400 rounded-full animate-bounce" style="animation-duration: 0.6s"></div>
@@ -150,6 +150,8 @@
   .pulse-active { animation: pulse 2s infinite ease-out; }
 </style>
 
+{{ chat_history|json_script:"chat-history" }}
+{{ interview_progress|json_script:"interview-progress" }}
 <script>
   // Configuration & State
   const SESSION_ID = Number("{{ session_id }}");
@@ -158,18 +160,21 @@
   const HINT_URL = `/mock-interview/${SESSION_ID}/hints/`;
   const REVIEW_URL = `/mock-interview/${SESSION_ID}/review/`;
 
+  const progress = JSON.parse(document.getElementById("interview-progress").textContent);
+  const SERVER_TRANSCRIPTION = {{ server_transcription|yesno:"true,false" }};
+
   const state = {
     active: false,
     awaiting: false,
     listening: false,
     count: 0,
-    maxQuestions: parseInt("{{ interview_progress.max_questions|default:8 }}") || 8,
-    currentQuestion: parseInt("{{ interview_progress.current_question|default:1 }}") || 1,
+    maxQuestions: progress.max_questions,
+    currentQuestion: progress.current_question,
     timeRemaining: 15 * 60, // 15 minutes in seconds
     timerInterval: null,
     recognition: null,
     preferredVoice: null,
-    history: JSON.parse('{{ initial_chat_history_json|safe|default:"[]" }}'),
+    history: JSON.parse(document.getElementById("chat-history").textContent),
     isSpeaking: false
   };
 
@@ -269,6 +274,10 @@
   }
 
   function speak(text) {
+    if (!window.speechSynthesis) {
+      toggleSpeakingUI(false);
+      return revealText(text);
+    }
     return new Promise((resolve) => {
       state.isSpeaking = true;
       toggleSpeakingUI(true);
@@ -320,90 +329,112 @@
     }
   }
 
+  // Voice answers: record and transcribe on the server when it has a speech service,
+  // otherwise use the browser's own speech recognition. Typing always works.
   let mediaRecorder = null;
   let audioChunks = [];
+  let discardRecording = false;
+  let recognition = null;
+  const BrowserSpeech = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  function setMicUI(listening, label) {
+    state.listening = listening;
+    els.statusDot.classList.remove("bg-slate-600", "bg-emerald-500", "bg-amber-500", "bg-red-500", "animate-pulse");
+    els.statusDot.classList.add(listening ? "bg-emerald-500" : "bg-slate-600");
+    els.statusDot.classList.toggle("animate-pulse", listening);
+    els.micBtn.classList.toggle("ring-2", listening);
+    els.micBtn.classList.toggle("ring-emerald-500/50", listening);
+    els.micIcon.className = (listening ? "ri-mic-fill" : "ri-mic-line") + " text-xl";
+    els.statusText.textContent = label;
+  }
 
   async function setupSpeech() {
+    if (SERVER_TRANSCRIPTION && navigator.mediaDevices && window.MediaRecorder) {
       try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          mediaRecorder = new MediaRecorder(stream);
-          
-          mediaRecorder.ondataavailable = (e) => {
-              if (e.data.size > 0) audioChunks.push(e.data);
-          };
-          
-          mediaRecorder.onstart = () => {
-              state.listening = true;
-              audioChunks = [];
-              els.statusDot.classList.replace("bg-slate-600", "bg-emerald-500");
-              els.statusDot.classList.add("animate-pulse");
-              els.statusText.textContent = "Recording Voice...";
-              els.micIcon.classList.replace("ri-mic-line", "ri-mic-fill");
-              els.micBtn.classList.add("ring-2", "ring-emerald-500/50");
-          };
-          
-          mediaRecorder.onstop = async () => {
-              state.listening = false;
-              els.statusDot.classList.remove("animate-pulse");
-              els.statusDot.classList.replace("bg-emerald-500", "bg-amber-500");
-              els.statusText.textContent = "Transcribing...";
-              els.micIcon.classList.replace("ri-mic-fill", "ri-mic-line");
-              els.micBtn.classList.remove("ring-2", "ring-emerald-500/50");
-              
-              const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
-              const formData = new FormData();
-              // Append WebM file to form data
-              formData.append("audio", audioBlob, "recording.webm");
-              
-              try {
-                  const res = await fetch(`/mock-interview/${SESSION_ID}/voice_interaction/`, {
-                      method: "POST",
-                      headers: { "X-CSRFToken": CSRF_TOKEN() },
-                      body: formData
-                  });
-                  const data = await res.json();
-                  if (data.transcript) {
-                      els.answerInput.value = data.transcript;
-                      submitAnswer();
-                  } else {
-                      els.statusText.textContent = "Transcription Failed";
-                      els.statusDot.classList.replace("bg-amber-500", "bg-red-500");
-                  }
-              } catch (e) {
-                  console.error(e);
-                  els.statusText.textContent = "Network Error";
-                  els.statusDot.classList.replace("bg-amber-500", "bg-red-500");
-              }
-          };
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) audioChunks.push(e.data); };
+        mediaRecorder.onstart = () => { audioChunks = []; setMicUI(true, "Recording Voice..."); };
+        mediaRecorder.onstop = transcribeRecording;
+        return;
       } catch (e) {
-          console.error("Microphone access denied", e);
+        console.warn("Microphone unavailable", e);
       }
+    } else if (BrowserSpeech) {
+      recognition = new BrowserSpeech();
+      recognition.lang = "en-IN";
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      let typed = "";
+      recognition.onstart = () => { typed = els.answerInput.value.trim(); setMicUI(true, "Listening..."); };
+      recognition.onresult = (event) => {
+        if (discardRecording) return;
+        const heard = Array.from(event.results).map(r => r[0].transcript).join(" ");
+        els.answerInput.value = (typed + " " + heard).replace(/\s+/g, " ").trim();
+      };
+      recognition.onend = () => setMicUI(false, "Mic Idle");
+      recognition.onerror = (event) => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") disableMic("Mic blocked. Type your answer.");
+      };
+      return;
+    }
+    disableMic("Type your answer");
+  }
+
+  function disableMic(label) {
+    recognition = null;
+    mediaRecorder = null;
+    setMicUI(false, label);
+    els.micBtn.classList.add("hidden");
+    els.answerInput.placeholder = "Type your answer here...";
+  }
+
+  async function transcribeRecording() {
+    if (discardRecording) { setMicUI(false, "Mic Idle"); return; }
+    setMicUI(false, "Transcribing...");
+    const formData = new FormData();
+    formData.append("audio", new Blob(audioChunks, { type: mediaRecorder.mimeType }), "recording.webm");
+    try {
+      const res = await fetch(`/mock-interview/${SESSION_ID}/voice_interaction/`, {
+        method: "POST",
+        headers: { "X-CSRFToken": CSRF_TOKEN() },
+        body: formData
+      });
+      const data = await res.json();
+      if (!data.transcript) throw new Error(data.error);
+      els.answerInput.value = data.transcript;
+      submitAnswer();
+    } catch (e) {
+      console.error(e);
+      els.statusText.textContent = "Couldn't hear that. Type your answer.";
+    }
   }
 
   function startListening() {
-    if (mediaRecorder && mediaRecorder.state === "inactive") {
-        mediaRecorder.start();
-    }
+    discardRecording = false;
+    if (mediaRecorder && mediaRecorder.state === "inactive") mediaRecorder.start();
+    else if (recognition && !state.listening) { try { recognition.start(); } catch (e) { /* already starting */ } }
   }
 
-  function stopListening() {
-    if (mediaRecorder && mediaRecorder.state === "recording") {
-        mediaRecorder.stop();
-    }
+  // discard: the answer was typed or already sent, so whatever is being recorded must not be submitted too
+  function stopListening(discard = false) {
+    discardRecording = discard;
+    if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop();
+    else if (recognition && state.listening) recognition.stop();
   }
 
   // --- API Interaction ---
 
   async function submitAnswer(type = "normal") {
     const text = type === "finish" ? "Wrap up the interview." : els.answerInput.value.trim();
-    if (!text && type !== "finish") return;
+    if ((!text && type !== "finish") || state.awaiting) return;
     
     // UI Feedback
     state.awaiting = true;
+    stopListening(true);
     els.statusText.textContent = "Analyzing...";
     els.statusDot.classList.replace("bg-slate-600", "bg-amber-500");
     els.sendBtn.disabled = true;
-    stopListening();
 
     try {
       const res = await fetch(INTERACT_URL, {
@@ -418,7 +449,12 @@
       });
       
       const data = await res.json();
-      if (!res.ok || data.error) throw new Error(data.error);
+      if (!res.ok || data.error) {
+        // The server's reason ("answer at least 5 questions...") is more useful than a generic one
+        els.statusText.textContent = "Mic Idle";
+        await revealText(data.error || "That didn't go through. Please try again.");
+        return;
+      }
 
       // Update state
       state.history.push({ role: "user", parts: [{ text }] });
@@ -471,6 +507,9 @@
       }
     } catch (e) {
       console.error(e);
+      els.startBtn.disabled = false;
+      els.startBtn.classList.remove("opacity-50");
+      revealText("We couldn't start the interview. Check your connection and try again.");
     }
   }
 
@@ -486,7 +525,8 @@
         data.hints.forEach(hint => {
           const div = document.createElement("div");
           div.className = "bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/5 p-4 rounded-2xl text-sm text-slate-700 dark:text-slate-300";
-          div.innerHTML = `<i class="ri-check-line text-cyan-600 dark:text-cyan-400 mr-2"></i> ${hint}`;
+          div.innerHTML = '<i class="ri-check-line text-cyan-600 dark:text-cyan-400 mr-2"></i> ';
+          div.appendChild(document.createTextNode(hint));
           els.coachBody.appendChild(div);
         });
         // Show hint button notification
@@ -523,13 +563,13 @@
   });
 
   els.endBtn.addEventListener("click", () => {
-    if (confirm("Are you sure you want to end the interview early? You will still get your feedback for completed questions.")) {
+    if (confirm(`End the interview now? You need at least ${progress.min_questions} answers to get feedback.`)) {
       submitAnswer("finish");
     }
   });
 
   // Init
-  window.speechSynthesis.onvoiceschanged = () => {
+  if (window.speechSynthesis) window.speechSynthesis.onvoiceschanged = () => {
     state.preferredVoice = pickVoice();
   };
 

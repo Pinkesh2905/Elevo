@@ -7,6 +7,7 @@ urlpatterns = [
     # Student Views
     path('', views.assessment_list, name='list'),
     path('attempt/<int:attempt_id>/', views.take_assessment, name='take'),
+    path('attempt/<int:attempt_id>/save/', views.save_answers, name='save_answers'),
     path('attempt/<int:attempt_id>/submit/', views.submit_assessment, name='submit'),
     path('attempt/<int:attempt_id>/proctoring/', views.log_proctoring_event, name='log_proctoring'),
     

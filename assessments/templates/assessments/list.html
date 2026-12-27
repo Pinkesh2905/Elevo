@@ -45,7 +45,7 @@
                 
                 <div class="flex items-center gap-2 mb-6">
                     <span class="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-widest border
-                        {% if attempt and attempt.status == 'SUBMITTED' %}bg-secondary/10 text-secondary border-secondary/20
+                        {% if attempt and attempt.is_finished %}bg-secondary/10 text-secondary border-secondary/20
                         {% elif attempt and attempt.status == 'IN_PROGRESS' %}bg-primary/10 text-primary border-primary/20
                         {% else %}bg-slate-500/10 text-slate-500 border-slate-500/20{% endif %}">
                         {{ attempt.get_status_display|default:"Not Started" }}
@@ -67,9 +67,9 @@
                     </div>
                 </div>
 
-                {% if attempt and attempt.status == 'SUBMITTED' %}
+                {% if attempt and attempt.is_finished %}
                 <div class="flex items-center justify-between p-4 rounded-2xl bg-emerald-500/5 border border-emerald-500/10">
-                    <span class="text-xs font-bold text-emerald-600 dark:text-emerald-400 italic">Score: {{ attempt.total_score }} Points</span>
+                    <span class="text-xs font-bold text-emerald-600 dark:text-emerald-400 italic">Score: {{ attempt.total_score|floatformat:"-1" }}{% if attempt.max_score %} / {{ attempt.max_score|floatformat:"-1" }}{% endif %} points{% if attempt.needs_manual_review %} (code not graded yet){% endif %}</span>
                     <i class="ri-checkbox-circle-fill text-emerald-500"></i>
                 </div>
                 {% elif now < assignment.start_window %}

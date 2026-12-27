@@ -2,11 +2,20 @@
 from django.contrib import admin
 from django.urls import path, include
 from django.conf import settings
+from django.http import HttpResponse
+from django.views.generic import RedirectView
 from django.conf.urls.static import static
 from django.contrib.auth import views as auth_views
 from users.views import custom_login
 
+def healthz(request):
+    """Cheap liveness check for uptime pingers: no database, no session."""
+    return HttpResponse("ok", content_type="text/plain")
+
+
 urlpatterns = [
+    path('healthz/', healthz, name='healthz'),
+    path('favicon.ico', RedirectView.as_view(url=settings.STATIC_URL + 'core/images/favicon.ico', permanent=True)),
     path('admin/', admin.site.urls),
     path('', include('core.urls')), 
     path('practice/', include('practice.urls')),

@@ -8,15 +8,17 @@ from django.contrib.auth.models import User
 from django.urls import reverse
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
-from mock_interview.views import _resume_text, _extract_resume_profile, _compute_resume_ats_insights
+from mock_interview.views import ResumeError, _resume_text, _extract_resume_profile, _compute_resume_ats_insights
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Avg, Count, Prefetch, Q
 from django.conf import settings
 from django.views.decorators.http import require_POST
-from django.utils.http import url_has_allowed_host_and_scheme, urlencode
+from django.utils.http import urlencode
 import logging
 import secrets
+from core.http import over_limit, safe_url
 from core.placement_readiness import (
     compute_readiness_score,
     confidence_from_activity,
@@ -35,6 +37,7 @@ from .forms import (
     ForgotPasswordForm, OTPVerificationForm, PasswordResetForm, 
     ResendVerificationForm, EmailChangeForm, TutorApplicationForm
 )
+from organizations.models import Organization
 from posts.models import Comment, Follow, Post, Repost
 from practice.models import Problem
 
@@ -79,9 +82,9 @@ def signup(request):
     if request.user.is_authenticated:
         return redirect('dashboard_redirect')
     
-    # Get invitation data from URL
-    invite_email = request.GET.get('email', '')
-    invite_token = request.GET.get('invite_token', '')
+    # Invitation data: in the URL when arriving, in hidden fields when the form is posted
+    invite_token = request.POST.get('invite_token') or request.GET.get('invite_token', '')
+    invite_email = request.GET.get('email', '') or (request.POST.get('email', '') if invite_token else '')
 
     if request.method == 'POST':
         form = SignupForm(request.POST)
@@ -150,6 +153,7 @@ def signup(request):
             params = {'mode': 'signup'}
             if invite_token:
                 params['invite_token'] = invite_token
+                params['next'] = reverse('organizations:join_org', args=[invite_token])
             if invite_email:
                 params['email'] = invite_email
             return redirect(f"{reverse('login')}?{urlencode(params)}")
@@ -158,6 +162,7 @@ def signup(request):
         params = {'mode': 'signup'}
         if invite_token:
             params['invite_token'] = invite_token
+            params['next'] = reverse('organizations:join_org', args=[invite_token])
         if invite_email:
             params['email'] = invite_email
         return redirect(f"{reverse('login')}?{urlencode(params)}")
@@ -308,6 +313,9 @@ def forgot_password(request):
             user = _find_user_by_email(email)
             if user is None:
                 messages.error(request, "No account found with this email.")
+            elif over_limit(f'reset:{user.pk}', 5, 60 * 60):
+                # Stops inbox flooding, and guessing the code by asking for new ones
+                messages.error(request, "Too many reset requests. Please try again in an hour.")
             else:
                 try:
                     with transaction.atomic():
@@ -469,7 +477,7 @@ def verify_email_change(request, token):
             return redirect('users:profile')
         
         # Check if new email is still available
-        if User.objects.filter(email=change_token.new_email).exists():
+        if User.objects.filter(email__iexact=change_token.new_email).exclude(pk=change_token.user_id).exists():
             messages.error(request, "This email is no longer available.")
             return redirect('users:profile')
         
@@ -521,46 +529,56 @@ def analyze_profile_resume(request):
             'suggestions': insights.get('suggestions', []),
             'breakdown': insights.get('breakdown', {})
         })
-    except Exception as e:
-        return JsonResponse({'success': False, 'error': str(e)}, status=500)
+    except ResumeError as e:
+        return JsonResponse({'success': False, 'error': str(e)}, status=400)
+    except Exception:
+        logger.exception("Profile resume analysis failed for user id=%s", request.user.pk)
+        return JsonResponse({'success': False, 'error': "We couldn't read your resume. Try uploading it again as a PDF."}, status=500)
 
 
 # --- Login View (username or email) ---
-def _safe_next_url(request):
-    """Return the ?next / posted next URL only if it points back at this site."""
-    candidate = request.POST.get('next') or request.GET.get('next') or ''
-    if candidate and url_has_allowed_host_and_scheme(
-        candidate,
-        allowed_hosts={request.get_host()},
-        require_https=request.is_secure(),
-    ):
-        return candidate
-    return ''
+LOGIN_ATTEMPTS = 15
+LOGIN_WINDOW_SECONDS = 15 * 60
 
 
 def custom_login(request):
     """Login with username or email. Errors are shown as toasts on the unified auth page."""
-    if request.user.is_authenticated:
-        return redirect(_safe_next_url(request) or 'dashboard_redirect')
+    next_url = safe_url(request, request.POST.get('next') or request.GET.get('next'))
 
-    next_url = _safe_next_url(request)
+    if request.user.is_authenticated:
+        # A signed-in user is only sent here for a page they may not open. Going back to
+        # it would bounce between the two pages forever.
+        if next_url and request.method == 'GET':
+            messages.warning(request, "Your account doesn't have access to that page.")
+        return redirect('dashboard_redirect')
 
     if request.method == 'POST':
+        username = (request.POST.get('username') or '').strip().lower()[:150]
+        if over_limit(f'login:{username}', LOGIN_ATTEMPTS, LOGIN_WINDOW_SECONDS):
+            messages.error(request, "Too many attempts. Wait 15 minutes, or reset your password.")
+            return render(request, 'registration/login.html', {'form': CustomLoginForm(), 'next': next_url}, status=429)
+
         form = CustomLoginForm(request, data=request.POST)
         if form.is_valid():
             user = form.get_user()
             auth_login(request, user)
+            cache.delete(f'login:{username}')
             messages.success(request, f"Welcome back, {user.username}!")
             return redirect(next_url or 'dashboard_redirect')
 
-        # Show the specific reason (wrong password, inactive account...) instead of failing silently
+        # Show the specific reason instead of failing silently
         errors = form.non_field_errors() or ["Invalid credentials. Please try again."]
         for error in errors:
             messages.error(request, error)
     else:
         form = CustomLoginForm()
 
-    return render(request, 'registration/login.html', {'form': form, 'next': next_url})
+    return render(request, 'registration/login.html', {
+        'form': form,
+        'next': next_url,
+        'invite_token': request.GET.get('invite_token', ''),
+        'invite_email': request.GET.get('email', '') if request.GET.get('invite_token') else '',
+    })
 
 
 # --- Logged-in User Profile View ---
@@ -875,7 +893,7 @@ def public_profile(request, username):
         ).exists()
 
     coding_total = coding_solved = coding_attempted = 0
-    aptitude_quizzes = aptitude_best = 0
+    aptitude_quizzes = aptitude_best = aptitude_avg = 0
     interview_completed = 0
     interview_avg = 0
     recent_achievements = []
@@ -886,7 +904,7 @@ def public_profile(request, username):
             user=user_profile.user, status='solved'
         ).count()
         coding_attempted = UserProblemProgress.objects.filter(
-            user=user_profile.user, status='attempted'
+            user=user_profile.user, status__in=['solved', 'attempted']
         ).count()
         solved_recent = Submission.objects.filter(
             user=user_profile.user, status='accepted'
@@ -908,6 +926,7 @@ def public_profile(request, username):
         aptitude_quizzes = quiz_qs.count()
         best_quiz = quiz_qs.order_by('-score_percent').first()
         aptitude_best = round(best_quiz.score_percent, 1) if best_quiz else 0
+        aptitude_avg = round(quiz_qs.aggregate(avg=Avg('score_percent'))['avg'] or 0, 1)
         for quiz in quiz_qs[:4]:
             recent_achievements.append({
                 'label': 'Aptitude quiz',
@@ -929,7 +948,6 @@ def public_profile(request, username):
     except Exception:
         pass
 
-    aptitude_avg = aptitude_best
     coding_readiness_score = (coding_solved / coding_attempted * 100) if coding_attempted else 0
     readiness_score = compute_readiness_score(aptitude_avg, coding_readiness_score, interview_avg)
     readiness_conf = confidence_from_activity(aptitude_quizzes, coding_attempted, interview_completed)
@@ -975,8 +993,14 @@ def account_settings(request):
 def delete_account(request):
     """Delete user account."""
     if request.method == 'POST':
-        password = request.POST.get('password')
-        if request.user.check_password(password):
+        password = request.POST.get('password') or ''
+        owned = Organization.objects.filter(admin=request.user).values_list('name', flat=True)
+        if owned:
+            messages.error(
+                request,
+                f"You own {', '.join(owned)}. Transfer ownership to another member first, then delete your account."
+            )
+        elif request.user.check_password(password):
             user = request.user
             logout(request)
             user.delete()
@@ -1005,6 +1029,7 @@ def admin_users(request):
 
 
 @login_required
+@require_POST
 def toggle_user_status(request, user_id):
     """Toggle user active status (admin only)."""
     if not is_admin(request.user):
@@ -1012,6 +1037,9 @@ def toggle_user_status(request, user_id):
         return redirect('dashboard_redirect')
     
     user = get_object_or_404(User, id=user_id)
+    if user == request.user:
+        messages.error(request, "You can't deactivate your own account.")
+        return redirect('users:admin_users')
     user.is_active = not user.is_active
     user.save()
     

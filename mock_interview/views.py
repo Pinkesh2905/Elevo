@@ -6,12 +6,10 @@ import re
 import tempfile
 import time
 import threading
+from datetime import timedelta
 from decimal import Decimal
 from difflib import SequenceMatcher
 
-import docx2txt
-import openai
-import pdfplumber
 from django.conf import settings
 from django.core.cache import cache
 from django.contrib import messages
@@ -19,11 +17,9 @@ from django.contrib.auth.decorators import login_required, user_passes_test
 from django.db import transaction
 from django.http import JsonResponse, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
-from django.template.loader import render_to_string, get_template
+from django.template.loader import render_to_string
 from django.utils import timezone
-from django.views.decorators.csrf import csrf_exempt
-from google import genai
-from google.genai import types
+from django.views.decorators.http import require_POST
 try:
     from django_q.tasks import async_task
 except Exception:  # pragma: no cover - qcluster may be unavailable in tests
@@ -33,6 +29,9 @@ from .forms import InterviewSetupForm
 from .models import InterviewTurn, MockInterviewSession
 
 logger = logging.getLogger(__name__)
+
+# The AI and document libraries take seconds to import, so they are imported where they
+# are used. At module level they delayed the first page after every cold start.
 
 MAX_INTERVIEW_QUESTIONS = getattr(settings, "MOCK_INTERVIEW_MAX_QUESTIONS", 8)
 MIN_INTERVIEW_QUESTIONS = getattr(settings, "MOCK_INTERVIEW_MIN_QUESTIONS", 5)
@@ -260,6 +259,7 @@ class AIService:
         if not self.gemini_key:
             raise RuntimeError("Gemini key missing")
         if self._gemini is None:
+            from google import genai
             self._gemini = genai.Client(api_key=self.gemini_key)
         self._resolve_gemini_models()
         last = None
@@ -268,6 +268,7 @@ class AIService:
                 cfg = {"temperature": temperature, "max_output_tokens": max_tokens}
                 if prefer_json:
                     cfg["response_mime_type"] = "application/json"
+                from google.genai import types
                 r = self._gemini.models.generate_content(model=model, contents=prompt, config=types.GenerateContentConfig(**cfg))
                 t = _strip(_gemini_text(r))
                 if t:
@@ -404,6 +405,16 @@ class AIService:
         ).aggregate(total=Sum("input_tokens") + Sum("output_tokens"))["total"] or 0
         return used < limit
 
+    def preload(self):
+        """Import the provider libraries; instant once they are loaded."""
+        try:
+            if self.gemini_key:
+                from google.genai import types  # noqa: F401
+            elif self.openai_key:
+                import openai  # noqa: F401
+        except ImportError:
+            logger.exception("AI provider library is missing")
+
     def _call_with_timeout(self, fn, *args, **kwargs):
         """Run *fn* in a thread; raise RuntimeError on timeout."""
         result = [None]
@@ -417,7 +428,7 @@ class AIService:
         t.start()
         t.join(timeout=self._CALL_TIMEOUT)
         if t.is_alive():
-            raise RuntimeError(f"AI call timed out after {self._CALL_TIMEOUT}s")
+            raise TimeoutError(f"AI call timed out after {self._CALL_TIMEOUT}s")
         if error[0]:
             raise error[0]
         return result[0]
@@ -452,6 +463,7 @@ class AIService:
             )
             raise RuntimeError("Monthly AI token quota exceeded")
 
+        self.preload()  # outside the timed calls, so a slow first import can't use up their time
         errors = []
         start = time.time()
         # --- Try Gemini with retry ---
@@ -476,6 +488,8 @@ class AIService:
                     return result
                 except Exception as exc:
                     errors.append(str(exc))
+                    if isinstance(exc, TimeoutError):
+                        break  # retrying would only keep the user waiting
                     if attempt < len(self._RETRY_DELAYS):
                         time.sleep(self._RETRY_DELAYS[attempt])
 
@@ -502,6 +516,8 @@ class AIService:
                     return result
                 except Exception as exc:
                     errors.append(str(exc))
+                    if isinstance(exc, TimeoutError):
+                        break  # retrying would only keep the user waiting
                     if attempt < len(self._RETRY_DELAYS):
                         time.sleep(self._RETRY_DELAYS[attempt])
 
@@ -520,11 +536,24 @@ class AIService:
 AI = AIService()
 
 
+MAX_RESUME_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_BYTES = 15 * 1024 * 1024
+
+
+class ResumeError(ValueError):
+    """A resume problem worth showing to the user as-is."""
+
+
 def _resume_text(upload, filename):
     name = (filename or getattr(upload, "name", "")).lower()
     ext = name.rsplit(".", 1)[-1] if "." in name else ""
+    # content_type is only on fresh uploads; asking a stored file its size costs a request
+    if hasattr(upload, "content_type") and upload.size > MAX_RESUME_BYTES:
+        raise ResumeError(f"Your resume can be up to {MAX_RESUME_BYTES // (1024 * 1024)} MB.")
     upload.seek(0)
     if ext == "pdf":
+        import pdfplumber
+
         with pdfplumber.open(upload) as pdf:
             return "\n".join([(p.extract_text() or "") for p in pdf.pages]).strip()
     if ext == "docx":
@@ -532,6 +561,8 @@ def _resume_text(upload, filename):
             tmp.write(upload.read())
             path = tmp.name
         try:
+            import docx2txt
+
             return _strip(docx2txt.process(path))
         finally:
             try:
@@ -540,7 +571,7 @@ def _resume_text(upload, filename):
                 pass
     if ext == "txt":
         return upload.read().decode("utf-8", errors="ignore").strip()
-    raise ValueError("Unsupported resume type")
+    raise ResumeError("Upload your resume as a PDF, DOCX or TXT file.")
 
 
 def _safe_list(value):
@@ -1586,6 +1617,21 @@ def _coerce_feedback(payload, session):
     return merged
 
 
+def split_feedback(session):
+    """
+    Return (ai_feedback, tutor_notes). Tutor notes live beside the AI feedback in the
+    same JSON; older reviews replaced it with plain text, so that counts as notes too.
+    """
+    raw = _strip(session.overall_feedback)
+    data = _parse_json(raw) if raw else None
+    if isinstance(data, dict):
+        return _coerce_feedback(data, session), _strip(str(data.get("tutor_feedback") or ""))
+    feedback = _coerce_feedback(None, session)
+    if raw and session.score is not None:
+        feedback["overall_score"] = int(session.score)
+    return feedback, raw
+
+
 def _apply_feedback_scores(session, feedback):
     fields = ["overall_feedback", "score", "feedback_status", "status", "updated_at"]
     session.score = feedback.get("overall_score")
@@ -1792,7 +1838,7 @@ def interview_setup(request):
     Collect job role, skills, and optionally a resume (file or profile-based).
     """
     # --- Subscription Limit Check ---
-    now = timezone.now()
+    now = timezone.localtime()  # the month starts at local midnight, not UTC
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     interviews_this_month = MockInterviewSession.objects.filter(
         user=request.user,
@@ -1898,9 +1944,14 @@ def interview_setup(request):
                 form = InterviewSetupForm(post, request.FILES)
                 request.session["mock_resume_context"] = parsed
             except Exception as exc:
+                if isinstance(exc, ResumeError):
+                    error = str(exc)
+                else:
+                    logger.exception("Resume parsing failed")
+                    error = "We couldn't read that resume. Try exporting it as a PDF again."
                 if action == "analyze" and is_ajax:
-                    return JsonResponse({"success": False, "error": f"Resume parse failed: {exc}"}, status=400)
-                messages.warning(request, f"Resume parse failed: {exc}")
+                    return JsonResponse({"success": False, "error": error}, status=400)
+                messages.warning(request, error)
 
         if action == "analyze":
             if not resume:
@@ -2004,6 +2055,8 @@ def interview_setup(request):
             return redirect("mock_interview:main_interview", session_id=session.id)
     else:
         form = InterviewSetupForm()
+        # Load the AI libraries while the user fills in the form
+        threading.Thread(target=AI.preload, daemon=True).start()
 
     return render(
         request,
@@ -2059,17 +2112,17 @@ def main_interview(request, session_id):
         "performance_band": session.current_band or session.performance_band or "standard",
         "selected_pack": session.selected_pack or "default",
         "interview_plan_json": json.dumps((session.parsed_resume_data or {}).get("interview_plan", _build_interview_plan(session))),
-        "initial_chat_history_json": json.dumps(history),
-        "interview_progress": json.dumps(
-            {
-                "total_questions": turns.count(),
-                "in_progress": turns.exists(),
-                "current_question": max(1, turns.count()),
-                "max_questions": MAX_INTERVIEW_QUESTIONS,
-                "stage": _question_stage(max(1, turns.count()), track=track),
-                "performance_band": session.current_band or session.performance_band or "standard",
-            }
-        ),
+        "chat_history": history,
+        "interview_progress": {
+            "total_questions": turns.count(),
+            "in_progress": turns.exists(),
+            "current_question": max(1, turns.count()),
+            "max_questions": MAX_INTERVIEW_QUESTIONS,
+            "min_questions": MIN_INTERVIEW_QUESTIONS,
+            "stage": _question_stage(max(1, turns.count()), track=track),
+            "performance_band": session.current_band or session.performance_band or "standard",
+        },
+        "server_transcription": bool(AI.openai_key),
         "ai_initialized": AI.enabled,
         "edge_tts_available": False,
     }
@@ -2093,11 +2146,14 @@ def ai_interaction_api(request, session_id):
         payload = json.loads(request.body or "{}")
     except json.JSONDecodeError:
         return JsonResponse({"error": "Invalid JSON payload."}, status=400)
+    if not isinstance(payload, dict):
+        return JsonResponse({"error": "Invalid JSON payload."}, status=400)
 
     interaction_id = _strip(payload.get("interaction_id"))
     user_response = _strip(payload.get("user_response"))
     time_remaining = payload.get("time_remaining")
-    if not user_response:
+    finish_requested = payload.get("request_type") == "finish"
+    if not user_response and not finish_requested:
         return JsonResponse({"error": "No user response provided."}, status=400)
     if interaction_id:
         idem_key = f"mock_interview:idem:{session.id}:{interaction_id}"
@@ -2113,7 +2169,8 @@ def ai_interaction_api(request, session_id):
         last_turn = session.turns.select_for_update().order_by("-turn_number").first()
         if not last_turn:
             return JsonResponse({"error": "Interview has not started."}, status=400)
-        if not _strip(last_turn.user_answer):
+        # "End interview" sends a control phrase, not an answer to the open question
+        if not finish_requested and not _strip(last_turn.user_answer):
             turn_eval = _score_turn(session, user_response)
             last_turn.user_answer = user_response
             last_turn.skill_tags = turn_eval["skill_tags"]
@@ -2138,7 +2195,6 @@ def ai_interaction_api(request, session_id):
     track = _session_track(session)
     answered_count = refreshed.filter(user_answer__isnull=False).exclude(user_answer="").count()
     duration_minutes = (timezone.now() - session.start_time).total_seconds() / 60 if session.start_time else 0
-    finish_requested = payload.get("request_type") == "finish"
     quality = _score_turn(session, user_response)
     recent_scores = [
         float(v)
@@ -2295,7 +2351,15 @@ def review_interview(request, session_id):
         return redirect("mock_interview:main_interview", session_id=session.id)
 
     if session.status == "FEEDBACK_PROCESSING" and (session.feedback_status or "pending") == "processing":
-        messages.info(request, "Your feedback is still processing. Refresh in a moment.")
+        if timezone.now() - session.updated_at > timedelta(minutes=3):
+            # The task died (restart, timeout). Generate it now rather than waiting forever.
+            feedback = _generate_feedback(session)
+            session.overall_feedback = json.dumps(feedback)
+            session.feedback_status = "ready"
+            session.status = "COMPLETED"
+            session.save(update_fields=_apply_feedback_scores(session, feedback))
+        else:
+            messages.info(request, "Your feedback is still processing. Refresh in a moment.")
     if session.status == "STARTED" and turns.filter(user_answer__isnull=False).exclude(user_answer="").count() >= 3:
         session.status = "COMPLETED"
         if not session.end_time:
@@ -2310,7 +2374,7 @@ def review_interview(request, session_id):
         else:
             session.save(update_fields=["status", "end_time", "updated_at"])
 
-    feedback = _coerce_feedback(_parse_json(session.overall_feedback or ""), session)
+    feedback, tutor_feedback = split_feedback(session)
     if not _strip(session.overall_feedback) and (session.feedback_status or "pending") != "processing":
         session.overall_feedback = json.dumps(feedback)
         session.feedback_status = "ready"
@@ -2388,6 +2452,7 @@ def review_interview(request, session_id):
         "turns": turns,
         "transcript": turns,
         "ai_feedback": feedback,
+        "tutor_feedback": tutor_feedback,
         "score_deg": feedback.get("overall_score", 70) * 3.6,
         "adaptive_timeline": [
             {
@@ -2427,6 +2492,7 @@ def review_interview(request, session_id):
 
 @login_required
 @user_passes_test(is_mock_interview_eligible, login_url="/login/")
+@require_POST
 def delete_session(request, session_id):
     session = get_object_or_404(MockInterviewSession, id=session_id, user=request.user)
     role = session.job_role or "Unknown role"
@@ -2518,7 +2584,12 @@ def practice_question_api(request, session_id):
     if isinstance(session.parsed_resume_data, dict):
         profile = session.parsed_resume_data.get("resume_profile", {}) or {}
         jd_fit = session.parsed_resume_data.get("jd_fit", {}) or {}
-    payload = json.loads(request.body or "{}")
+    try:
+        payload = json.loads(request.body or "{}")
+    except json.JSONDecodeError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     focus = payload.get("focus_area") or session.key_skills or session.job_role or "general"
     stage = _question_stage(max(1, session.turns.count()), track=track)
     cache_key = f"mock_interview:practice:{session.id}:{stage}:{focus}:{session.current_band or session.performance_band}"
@@ -2543,7 +2614,7 @@ def practice_question_api(request, session_id):
             questions = [str(x) for x in parsed["questions"] if str(x).strip()][:4]
     except Exception:
         pass
-    if not questions:
+    if not questions or len(questions) < 4:
         if track == "technical":
             questions = [
                 "From your resume, explain one technical project architecture and your decisions.",
@@ -2609,75 +2680,44 @@ def ai_health_check(request):
 
 
 @login_required
-@csrf_exempt
+@require_POST
 def voice_interaction_api(request, session_id):
     """
-    Endpoint that handles incoming WebRTC audio blobs,
-    sends them to Whisper API (OpenAI) for STT, and returns transcription.
+    Transcribe a recorded answer with Whisper. Returns 503 when no speech service is
+    configured, so the page can fall back; it must never invent an answer.
     """
-    if request.method != 'POST':
-        return JsonResponse({"error": "Method not allowed"}, status=405)
-    
-    # 1. Extract audio file
+    get_object_or_404(MockInterviewSession, id=session_id, user=request.user)
+
     audio_file = request.FILES.get('audio')
     if not audio_file:
         return JsonResponse({"error": "No audio file provided."}, status=400)
-    
-    # 2. Transcribe via Whisper
-    # Use OpenAI client locally
-    transcript = ""
+    if audio_file.size > MAX_AUDIO_BYTES:
+        return JsonResponse({"error": "That recording is too long. Please type your answer."}, status=400)
+    if not AI.openai_key:
+        return JsonResponse({"error": "Voice answers aren't available. Please type your answer."}, status=503)
+
     try:
-        if AI.openai_key:
-            client = openai.OpenAI(api_key=AI.openai_key)
-            # Must save file temporarily or pass directly to OpenAI
-            # OpenAI requires a tuple of filename and file content
-            # .webm wrapper ensures compatibility
-            response = client.audio.transcriptions.create(
-                model="whisper-1",
-                file=("audio.webm", audio_file.read())
-            )
-            transcript = response.text
-        else:
-            # Fallback mock for local without API key
-            transcript = "This is a mock transcription due to missing OpenAI key."
-    except Exception as e:
-        return JsonResponse({"error": f"Transcription error: {str(e)}"}, status=500)
-        
-    return JsonResponse({"transcript": transcript})
+        import openai
+
+        client = openai.OpenAI(api_key=AI.openai_key, timeout=45)
+        response = client.audio.transcriptions.create(
+            model="whisper-1",
+            file=("audio.webm", audio_file.read())
+        )
+    except Exception:
+        logger.exception("Transcription failed for session %s", session_id)
+        return JsonResponse({"error": "We couldn't transcribe that. Please type your answer."}, status=502)
+    return JsonResponse({"transcript": response.text})
 
 
 @login_required
 def download_pdf_report(request, session_id):
-    """
-    Generates a professional PDF interview transcript and rubric report.
-    """
-    session = get_object_or_404(MockInterviewSession, id=session_id, user=request.user)
-    turns = session.turns.all().order_by('turn_number')
-    
-    template_path = 'mock_interview/pdf_report.html'
-    context = {
-        'session': session,
-        'turns': turns,
-        'user': request.user,
-    }
-    
-    response = HttpResponse(content_type='application/pdf')
-    response['Content-Disposition'] = f'attachment; filename="interview_report_{session.id}.pdf"'
-    
-    template = get_template(template_path)
-    html = template.render(context)
-    
-    try:
-        from xhtml2pdf import pisa
-    except ImportError:
-        pisa = None
+    """Download the interview report: scores, feedback and transcript."""
+    from .pdf import build_interview_report
 
-    if pisa is None:
-        return HttpResponse("xhtml2pdf is not installed or missing system dependencies (like cairo).")
-        
-    pisa_status = pisa.CreatePDF(html, dest=response)
-    if pisa_status.err:
-        return HttpResponse('We had some errors <pre>' + html + '</pre>')
+    session = get_object_or_404(MockInterviewSession.objects.select_related("user"), id=session_id, user=request.user)
+    feedback, tutor_feedback = split_feedback(session)
+    pdf = build_interview_report(session, session.turns.order_by("turn_number"), feedback, tutor_feedback)
+    response = HttpResponse(pdf, content_type="application/pdf")
+    response["Content-Disposition"] = f'attachment; filename="elevo_interview_{session.id}.pdf"'
     return response
-
-

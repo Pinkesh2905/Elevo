@@ -1,3 +1,5 @@
+from datetime import timedelta
+
 from django.db import models
 from django.contrib.auth.models import User
 from organizations.models import Organization
@@ -46,6 +48,11 @@ class Assessment(models.Model):
     class Meta:
         ordering = ['-created_at']
         
+    @property
+    def max_score(self):
+        from .grading import CODING_POINTS
+        return self.aptitude_problems.count() + CODING_POINTS * self.coding_problems.count()
+
     def __str__(self):
         return f"{self.title} - {self.organization.name}"
 
@@ -93,6 +100,11 @@ class AssessmentAttempt(models.Model):
     aptitude_score = models.FloatField(default=0, help_text="Pre-calculated aptitude score")
     coding_score = models.FloatField(default=0, help_text="Pre-calculated coding score")
     total_score = models.FloatField(default=0)
+    max_score = models.FloatField(default=0, help_text="Points available when the attempt was graded")
+
+    # Autosaved while the test is open, so a refresh or crash loses nothing
+    answers = models.JSONField(default=dict, blank=True)
+    grading_details = models.JSONField(default=dict, blank=True, help_text="Per coding task: cases passed, and whether it could be graded")
     
     # Proctoring flags tracked client-side
     tab_switch_count = models.PositiveIntegerField(default=0)
@@ -100,7 +112,24 @@ class AssessmentAttempt(models.Model):
     class Meta:
         ordering = ['-start_time']
         unique_together = ('assignment', 'user')
-        
+
+    @property
+    def deadline(self):
+        """When this attempt closes: its own duration, or the window's end if sooner."""
+        end = self.assignment.end_window
+        if self.start_time:
+            end = min(end, self.start_time + timedelta(minutes=self.assignment.assessment.duration_minutes))
+        return end
+
+    @property
+    def is_finished(self):
+        return self.status in ('SUBMITTED', 'AUTO_SUBMITTED', 'VIOLATION_BLOCKED')
+
+    @property
+    def needs_manual_review(self):
+        """True if some code could not be run (e.g. the code runner was down)."""
+        return any(not d.get('graded', True) for d in (self.grading_details or {}).values())
+
     def __str__(self):
         return f"{self.user.username} attempt for {self.assignment.assessment.title}"
 
@@ -113,6 +142,7 @@ class ProctoringLog(models.Model):
         ('EXIT_FULL_SCREEN', 'Exited Full Screen Mode'),
         ('COPY_PASTE', 'Attempted Copy/Paste'),
         ('WEBCAM_SNAPSHOT', 'Webcam Snapshot'),
+        ('WEBCAM_DENIED', 'Webcam Unavailable or Denied'),
     ]
     
     attempt = models.ForeignKey(AssessmentAttempt, on_delete=models.CASCADE, related_name='proctoring_logs')

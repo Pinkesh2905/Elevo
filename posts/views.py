@@ -7,9 +7,12 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.views.decorators.http import require_POST
 
-from users.models import UserProfile
+from core.http import redirect_back
 from .forms import CommentForm, PostForm, RepostForm
 from .models import Comment, Follow, Like, Post, Repost, Share
+
+
+FEED_LIMIT = 60
 
 
 def _build_activity_feed(posts, reposts):
@@ -101,7 +104,10 @@ def feed_view(request):
         posts = base_posts.filter(author_id__in=visible_user_ids)
         reposts = base_reposts.filter(user_id__in=visible_user_ids)
 
-    activity_items = _build_activity_feed(posts, reposts)
+    # Newest first, capped: loading every post ever made gets slower with each one
+    activity_items = _build_activity_feed(
+        posts.order_by("-created_at")[:FEED_LIMIT], reposts.order_by("-created_at")[:FEED_LIMIT]
+    )[:FEED_LIMIT]
     liked_post_ids = set(
         Like.objects.filter(user=request.user).values_list("post_id", flat=True)
     )
@@ -109,7 +115,7 @@ def feed_view(request):
     suggested_users = User.objects.exclude(id=request.user.id).exclude(
         id__in=following_ids
     ).select_related("profile").annotate(
-        posts_count=Count("posts"),
+        posts_count=Count("posts", distinct=True),
         followers_count=Count("follower_links", distinct=True),
     ).order_by("-posts_count", "-followers_count")[:6]
 
@@ -164,8 +170,7 @@ def add_comment(request, post_id):
     else:
         messages.error(request, "Comment could not be posted.")
 
-    next_url = request.POST.get("next") or request.META.get("HTTP_REFERER") or reverse("posts:feed")
-    return redirect(next_url)
+    return redirect_back(request, "posts:feed")
 
 
 @login_required
@@ -178,7 +183,7 @@ def repost(request, post_id):
         if is_ajax:
             return JsonResponse({"success": False, "message": "You cannot repost your own post."}, status=400)
         messages.warning(request, "You cannot repost your own post.")
-        return redirect(request.META.get("HTTP_REFERER", reverse("posts:feed")))
+        return redirect_back(request, "posts:feed")
 
     form = RepostForm(request.POST)
     repost_comment = ""
@@ -219,7 +224,7 @@ def repost(request, post_id):
                 })
             messages.info(request, "You already reposted this.")
 
-    return redirect(request.POST.get("next") or request.META.get("HTTP_REFERER", reverse("posts:feed")))
+    return redirect_back(request, "posts:feed")
 
 
 @login_required
